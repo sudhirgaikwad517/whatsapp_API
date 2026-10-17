@@ -4,6 +4,7 @@ import { prisma } from '../config/database.js';
 import { logger } from '../utils/logger.js';
 import { disappearingMessagesQueue } from '../queues/index.js';
 import { emitToOrganization } from '../socket/inbox.gateway.js';
+import { settleUnbilledUsage } from '../services/billing-wallet.service.js';
 
 /**
  * WhatsApp-style disappearing messages — deletes messages that have aged
@@ -22,6 +23,16 @@ async function sweepExpiredMessages(): Promise<void> {
     const cutoff = new Date(Date.now() - seconds * 1000);
 
     try {
+      // Usage is billed by counting Message rows — only commit (and then
+      // delete) when this sweep actually has something to remove, so a
+      // template that disappears before reconciliation is still charged.
+      const hasExpired = await prisma.message.findFirst({
+        where: { conversationId: convo.id, createdAt: { lt: cutoff } },
+        select: { id: true },
+      });
+      if (!hasExpired) continue;
+      await settleUnbilledUsage(convo.organizationId);
+
       const { count } = await prisma.message.deleteMany({
         where: { conversationId: convo.id, createdAt: { lt: cutoff } },
       });

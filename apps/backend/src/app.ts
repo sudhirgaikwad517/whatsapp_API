@@ -29,6 +29,8 @@ import catalogRoutes from './routes/catalog.routes.js';
 import supportTicketRoutes from './routes/support-ticket.routes.js';
 import leadRoutes from './routes/lead.routes.js';
 import superAdminRoutes from './routes/superadmin.routes.js';
+import apiKeyRoutes from './routes/api-key.routes.js';
+import publicApiRoutes from './routes/public-api.routes.js';
 
 export function createApp(): Application {
   const app = express();
@@ -176,6 +178,9 @@ export function createApp(): Application {
   app.use('/api/v1/support-tickets', supportTicketRoutes);
   app.use('/api/v1/leads', leadRoutes);
   app.use('/api/v1/superadmin', superAdminRoutes);
+  app.use('/api/v1/api-keys', apiKeyRoutes);
+  // Developer API — authenticated by API key, not a dashboard session
+  app.use('/api/v1/public', publicApiRoutes);
 
 
   // ── 404 Handler ───────────────────────────────────────────────────────────

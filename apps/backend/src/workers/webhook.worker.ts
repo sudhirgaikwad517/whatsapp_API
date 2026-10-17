@@ -5,9 +5,95 @@ import { redis } from '../config/redis.js';
 import { logger } from '../utils/logger.js';
 import { mediaQueue, autoResponderQueue } from '../queues/index.js';
 import { emitToOrganization } from '../socket/inbox.gateway.js';
+import { enqueueDeveloperWebhook } from '../services/developer-webhook.service.js';
+import {
+  handleMetaErrorCode,
+  evaluateCampaignHealth,
+  pauseOrgMessaging,
+  clearOrgPauseIfCode,
+} from '../services/messaging-safety.service.js';
+
+/**
+ * Account-health webhooks (these arrive under the WABA id, with no
+ * phone_number_id). The app must be subscribed to these fields in the Meta
+ * App Dashboard → WhatsApp → Configuration → Webhook fields.
+ */
+async function processAccountHealthChange(wabaId: string, field: string, value: any) {
+  const waAccounts = await prisma.whatsappAccount.findMany({
+    where: { wabaId, deletedAt: null },
+    select: { id: true, organizationId: true, displayPhoneNumber: true },
+  });
+  if (waAccounts.length === 0) {
+    logger.warn({ wabaId, field }, 'Account health webhook for unknown WABA — skipping.');
+    return;
+  }
+
+  for (const acc of waAccounts) {
+    if (field === 'phone_number_quality_update') {
+      // event: FLAGGED (quality dropped to low) / UNFLAGGED / DOWNGRADE / UPGRADE
+      const event = String(value?.event || '').toUpperCase();
+      await prisma.whatsappAccount.update({
+        where: { id: acc.id },
+        data: {
+          ...(value?.current_limit ? { messagingLimitTier: String(value.current_limit) } : {}),
+          ...(event === 'FLAGGED' ? { qualityRating: 'RED' } : event === 'UNFLAGGED' ? { qualityRating: 'GREEN' } : {}),
+        },
+      });
+      if (event === 'FLAGGED' || event === 'DOWNGRADE') {
+        await pauseOrgMessaging(acc.organizationId, {
+          scope: 'MARKETING',
+          code: 'QUALITY_FLAGGED',
+          reason: `Meta ${event === 'FLAGGED' ? 'flagged your number for low quality' : `lowered your messaging limit to ${value?.current_limit || 'a lower tier'}`} — customers are blocking or reporting your messages. Marketing is paused until quality recovers.`,
+          durationMs: null,
+        });
+      } else if (event === 'UNFLAGGED') {
+        await clearOrgPauseIfCode(acc.organizationId, 'QUALITY_FLAGGED');
+      }
+      logger.warn({ wabaId, event, currentLimit: value?.current_limit }, 'Phone number quality update received');
+    } else if (field === 'account_update') {
+      // e.g. ACCOUNT_VIOLATION, ACCOUNT_RESTRICTION, DISABLED_UPDATE, ACCOUNT_DELETED
+      const event = String(value?.event || '').toUpperCase();
+      const restrictive = ['ACCOUNT_VIOLATION', 'ACCOUNT_RESTRICTION', 'DISABLED_UPDATE', 'ACCOUNT_DELETED', 'PARTNER_REMOVED'];
+      if (restrictive.includes(event)) {
+        const detail = value?.violation_info?.violation_type || value?.ban_info?.waba_ban_state || '';
+        await pauseOrgMessaging(acc.organizationId, {
+          scope: 'ALL',
+          code: `META_${event}`,
+          reason: `Meta reported ${event.toLowerCase().replace(/_/g, ' ')}${detail ? ` (${detail})` : ''} on this WhatsApp account.`,
+          durationMs: null,
+        });
+        if (event === 'DISABLED_UPDATE' || event === 'ACCOUNT_DELETED') {
+          await prisma.whatsappAccount.update({ where: { id: acc.id }, data: { status: 'SUSPENDED' } });
+        }
+      }
+      logger.warn({ wabaId, event, value }, 'WhatsApp account update received');
+    } else if (field === 'message_template_status_update') {
+      // Meta pauses/disables a template whose recipients block or report it.
+      const newStatus = String(value?.event || '').toUpperCase();
+      if (value?.message_template_id && newStatus) {
+        await prisma.template.updateMany({
+          where: { whatsappAccountId: acc.id, metaTemplateId: String(value.message_template_id) },
+          data: { status: newStatus },
+        });
+      }
+      if (['PAUSED', 'DISABLED', 'FLAGGED'].includes(newStatus)) {
+        logger.warn({ wabaId, template: value?.message_template_name, newStatus, reason: value?.reason }, 'Meta restricted a template');
+      }
+    }
+  }
+}
 import type { MetaWebhookEntry } from '@prowexa/shared-types';
 
 const DEDUP_TTL_SECONDS = 86400; // 24 hours
+
+// Meta doesn't guarantee status webhooks arrive in order — a late "delivered"
+// can land after "read". A status may only move a message forward through
+// this sequence; FAILED is terminal and can always be applied.
+const STATUS_RANK: Record<string, number> = { ACCEPTED: 0, SENT: 1, DELIVERED: 2, READ: 3 };
+function statusesBelow(target: string): string[] {
+  const rank = STATUS_RANK[target];
+  return Object.keys(STATUS_RANK).filter((s) => STATUS_RANK[s] < rank);
+}
 
 /**
  * BullMQ Worker: Processes all incoming Meta webhook events.
@@ -21,6 +107,10 @@ export const webhookWorker = new Worker(
     logger.debug({ jobId: job.id }, 'Processing webhook entry');
 
     for (const change of entry.changes) {
+      if (['phone_number_quality_update', 'account_update', 'message_template_status_update'].includes(change.field)) {
+        await processAccountHealthChange(entry.id, change.field, change.value);
+        continue;
+      }
       if (change.field !== 'messages') continue;
 
       const { value } = change;
@@ -367,6 +457,20 @@ export const webhookWorker = new Worker(
             message: savedMessage,
           });
 
+          await enqueueDeveloperWebhook(waAccount.organizationId, 'message.received', {
+            id: savedMessage.id,
+            wamid: msg.id,
+            from: contact.phoneNumber,
+            contactName: senderName || contact.firstName || null,
+            type: msg.type,
+            text: extractedText,
+            buttonReplyId: inboundButtonReplyId,
+            listReplyId: inboundListReplyId,
+            mediaId: content.mediaId || null,
+            conversationId: conversation.id,
+            receivedAt: savedMessage.createdAt,
+          });
+
           // ── Automated Multi-Tenant Keyword Auto-Responder & Flow Engine ────────────────────────
           if (extractedText) {
             const textBody = extractedText.trim();
@@ -706,9 +810,8 @@ export const webhookWorker = new Worker(
             failed: 'FAILED',
           };
 
-          const updateData: Record<string, any> = {
-            status: statusMap[status.status] ?? 'SENT',
-          };
+          const newStatus = statusMap[status.status] ?? 'SENT';
+          const updateData: Record<string, any> = { status: newStatus };
 
           if (status.status === 'sent') updateData.sentAt = new Date();
           if (status.status === 'delivered') updateData.deliveredAt = new Date();
@@ -716,12 +819,47 @@ export const webhookWorker = new Worker(
           if (status.status === 'failed' && status.errors?.[0]) {
             updateData.errorCode = String(status.errors[0].code);
             updateData.errorMessage = status.errors[0].title;
+            // Account locked / spam limit / policy block → stop the queue now.
+            await handleMetaErrorCode(waAccount.organizationId, status.errors[0].code);
           }
 
-          await prisma.message.updateMany({
-            where: { wamid: status.id },
+          // Only advance the status (never let a late event downgrade READ
+          // back to DELIVERED); the event's own timestamp is recorded either way.
+          const { count: statusAdvanced } = await prisma.message.updateMany({
+            where: {
+              wamid: status.id,
+              ...(newStatus === 'FAILED' ? {} : { status: { in: statusesBelow(newStatus) as any } }),
+            },
             data: updateData,
           });
+          if (statusAdvanced === 0) {
+            const { status: _ignored, ...timestampsOnly } = updateData;
+            if (Object.keys(timestampsOnly).length) {
+              await prisma.message.updateMany({ where: { wamid: status.id }, data: timestampsOnly });
+            }
+          } else {
+            const updatedMessage = await prisma.message.findFirst({
+              where: { wamid: status.id, organizationId: waAccount.organizationId },
+              select: {
+                id: true,
+                status: true,
+                errorCode: true,
+                errorMessage: true,
+                conversation: { select: { contact: { select: { phoneNumber: true } } } },
+              },
+            });
+            if (updatedMessage) {
+              await enqueueDeveloperWebhook(waAccount.organizationId, 'message.status', {
+                id: updatedMessage.id,
+                wamid: status.id,
+                to: updatedMessage.conversation.contact.phoneNumber,
+                status: updatedMessage.status,
+                errorCode: updatedMessage.errorCode,
+                errorMessage: updatedMessage.errorMessage,
+                timestamp: status.timestamp ? new Date(Number(status.timestamp) * 1000).toISOString() : new Date().toISOString(),
+              });
+            }
+          }
 
           // Also update campaign recipient and campaign counters if applicable
           let recipient = await prisma.campaignRecipient.findFirst({
@@ -836,6 +974,9 @@ export const webhookWorker = new Worker(
                 where: { id: recipient.campaignId },
                 data: { failedCount: { increment: 1 } },
               });
+              // Most list-quality failures (undeliverable, ecosystem) only
+              // show up here, asynchronously — check the campaign right away.
+              await evaluateCampaignHealth(recipient.campaignId);
               await prisma.contactTimeline.create({
                 data: {
                   organizationId: waAccount.organizationId,

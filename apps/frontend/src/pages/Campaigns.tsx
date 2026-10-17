@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Megaphone, Plus, Calendar, CheckCircle2, Clock, Trash2, RotateCw, BarChart3, Eye, Repeat } from 'lucide-react';
+import { Megaphone, Plus, Calendar, CheckCircle2, Clock, Trash2, RotateCw, BarChart3, Eye, Repeat, PauseCircle, ShieldAlert } from 'lucide-react';
 import { apiClient } from '../services/api.client';
 import { CreateCampaignModal } from '../components/campaigns/CreateCampaignModal';
 import { CampaignAnalyticsModal } from '../components/campaigns/CampaignAnalyticsModal';
@@ -13,7 +13,31 @@ export const Campaigns: React.FC = () => {
   const [selectedAnalyticsId, setSelectedAnalyticsId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [pausingId, setPausingId] = useState<string | null>(null);
   const queryClient = useQueryClient();
+
+  // Shows why sending is blocked when a safety guard paused the account.
+  const { data: org } = useQuery({
+    queryKey: ['organization'],
+    queryFn: async () => (await apiClient.get('/organization')).data.data,
+    refetchInterval: 30000,
+  });
+  const pauseActive =
+    org?.messagingPausedAt && (!org.messagingPausedUntil || new Date(org.messagingPausedUntil) > new Date());
+
+  const handlePauseCampaign = async (id: string, name: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      setPausingId(id);
+      await apiClient.post(`/campaigns/${id}/pause`);
+      toast.success(`Campaign "${name}" paused`, { description: 'Unsent messages stay queued — click Resume to continue.' });
+      await queryClient.invalidateQueries({ queryKey: ['campaigns'] });
+    } catch (err: any) {
+      toast.error('Failed to pause campaign', { description: err?.response?.data?.error?.message || err.message });
+    } finally {
+      setPausingId(null);
+    }
+  };
 
   const { data: campaigns, isLoading } = useQuery({
     queryKey: ['campaigns'],
@@ -76,6 +100,23 @@ export const Campaigns: React.FC = () => {
         </button>
       </div>
 
+      {pauseActive && (
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-sm text-rose-200 flex gap-3">
+          <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="font-bold text-rose-300">
+              {org.messagingPauseScope === 'ALL' ? 'All template sending is paused' : 'Marketing messages are paused'} to protect your WhatsApp number
+            </div>
+            <div className="text-xs text-rose-200/80 mt-1 break-words">{org.messagingPauseReason}</div>
+            <div className="text-[11px] text-rose-200/60 mt-1">
+              {org.messagingPausedUntil
+                ? `Resumes automatically on ${new Date(org.messagingPausedUntil).toLocaleString()}.`
+                : 'Contact support to review and resume your account.'}
+            </div>
+          </div>
+        </div>
+      )}
+
       {isLoading ? (
         <div className="text-center py-12 text-slate-500">Loading campaign dispatches...</div>
       ) : (
@@ -126,6 +167,11 @@ export const Campaigns: React.FC = () => {
                       >
                         {camp.status}
                       </span>
+                      {camp.status === 'PAUSED' && camp.pausedReason && (
+                        <div className="text-[11px] text-amber-300/80 mt-1 max-w-[260px] whitespace-normal leading-snug">
+                          {camp.pausedReason}
+                        </div>
+                      )}
                     </td>
                     <td className="py-4 px-6 font-semibold">{camp.totalTarget?.toLocaleString()} contacts</td>
                     <td className="py-4 px-6 text-slate-300 text-xs">
@@ -152,7 +198,18 @@ export const Campaigns: React.FC = () => {
                           <BarChart3 className="w-3.5 h-3.5 mr-1.5" />
                           Analytics
                         </button>
-                        {(camp.status === 'PAUSED' || camp.status === 'PROCESSING') && (
+                        {(camp.status === 'PROCESSING' || camp.status === 'SCHEDULED') && (
+                          <button
+                            onClick={(e) => handlePauseCampaign(camp.id, camp.name, e)}
+                            disabled={pausingId === camp.id}
+                            title="Stop sending — unsent messages stay queued"
+                            className="px-2.5 py-1.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/20 rounded-lg text-xs font-semibold flex items-center transition-all disabled:opacity-50"
+                          >
+                            <PauseCircle className="w-3.5 h-3.5 mr-1.5" />
+                            Pause
+                          </button>
+                        )}
+                        {camp.status === 'PAUSED' && (
                           <button
                             onClick={(e) => handleRetryCampaign(camp.id, camp.name, e)}
                             disabled={retryingId === camp.id}

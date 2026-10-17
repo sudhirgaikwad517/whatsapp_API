@@ -81,6 +81,13 @@ router.delete('/organizations/:id', SuperAdminController.deleteOrganization);
  * @desc    Toggle organization suspension state
  */
 router.post('/suspension', SuperAdminController.toggleSuspension);
+
+/**
+ * @route   PATCH /api/v1/superadmin/organizations/:id/messaging-safety
+ * @desc    Resume auto-paused messaging, override the daily recipient cap, or
+ *          approve high-risk marketing content for a reviewed business
+ */
+router.patch('/organizations/:id/messaging-safety', SuperAdminController.updateMessagingSafety);
 router.post('/plan-tier', SuperAdminController.updatePlanTier);
 router.post('/grant-credits', SuperAdminController.grantAiCredits);
 router.post('/credit-wallet', SuperAdminController.manualCreditWallet);

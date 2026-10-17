@@ -144,11 +144,18 @@ export async function markPaymentOrderPaid(paymentOrderId: string): Promise<void
       orderBy: { updatedAt: 'desc' },
     });
     if (conversation) {
-      await sendOutboundTextMessage(
-        paymentOrder.organizationId,
-        conversation.id,
-        `✅ *Payment Received!*\n\nThank you — we've received your payment of ₹${Number(paymentOrder.totalAmount).toFixed(2)}. Your order is confirmed.`
-      );
+      // The order is already confirmed by this point — a free-form
+      // confirmation can't go out if the customer's 24h service window has
+      // closed, and that must not stop the dashboard event/log below.
+      try {
+        await sendOutboundTextMessage(
+          paymentOrder.organizationId,
+          conversation.id,
+          `✅ *Payment Received!*\n\nThank you — we've received your payment of ₹${Number(paymentOrder.totalAmount).toFixed(2)}. Your order is confirmed.`
+        );
+      } catch (err) {
+        logger.warn({ err, paymentOrderId: paymentOrder.id }, 'Could not send payment confirmation message to customer.');
+      }
     }
   }
 

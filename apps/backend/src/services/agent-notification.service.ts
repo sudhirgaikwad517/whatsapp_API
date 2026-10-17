@@ -123,7 +123,6 @@ export async function notifyAgentOfEscalation(
       data: {
         lastMessageSnippet: `[Template: ${template.name}]`,
         lastMessageAt: new Date(),
-        windowExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
       },
     });
 

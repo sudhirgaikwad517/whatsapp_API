@@ -274,3 +274,18 @@ export async function uploadInvoiceLogo(req: Request, res: Response, next: NextF
     next(err);
   }
 }
+
+export async function updateMessagingSafety(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const { resume, dailyMarketingLimit, highRiskContentApproved } = req.body || {};
+    const data = await SuperAdminService.updateMessagingSafety(
+      req.params.id,
+      { resume, dailyMarketingLimit, highRiskContentApproved },
+      req.user!.userId,
+      req.ip
+    );
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}

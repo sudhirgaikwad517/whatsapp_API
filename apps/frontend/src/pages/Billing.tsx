@@ -218,9 +218,13 @@ export const Billing: React.FC = () => {
   const usage = walletData?.usage || {
     marketingSent: 0,
     utilitySent: 0,
+    authenticationSent: 0,
     serviceCount: 0,
     totalChargesBilled: 0,
   };
+  // Live rates from the backend's Pricing Rules (these used to be hardcoded
+  // here, so the page showed wrong totals as soon as a rate was changed).
+  const usageRates = usage.rates || { marketing: 1, utility: 0.2, authentication: 0.25 };
 
   const isNegative = rawBalance < 0;
   const aiCredits = creditsData?.aiCreditsBalance ?? 0;
@@ -356,6 +360,10 @@ export const Billing: React.FC = () => {
                 <span>Utility Sent:</span>
                 <span className="font-bold text-blue-400">{usage.utilitySent || 0} msgs</span>
               </div>
+              <div className="flex justify-between">
+                <span>Authentication (OTP) Sent:</span>
+                <span className="font-bold text-amber-400">{usage.authenticationSent || 0} msgs</span>
+              </div>
             </div>
           </div>
         </div>
@@ -373,13 +381,13 @@ export const Billing: React.FC = () => {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-xs">
           <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
             <span className="text-slate-400 font-semibold uppercase block text-[10px]">Marketing Messages</span>
             <div className="text-2xl font-black text-emerald-400">{usage.marketingSent || 0}</div>
             <div className="text-slate-400 space-y-0.5 text-[11px]">
-              <div>Rate: 1 Credit / msg</div>
-              <div className="text-emerald-400 font-bold">Total: {((usage.marketingSent || 0) * 1.00).toFixed(2)} Credits</div>
+              <div>Rate: {Number(usageRates.marketing).toFixed(2)} Credits / msg</div>
+              <div className="text-emerald-400 font-bold">Total: {((usage.marketingSent || 0) * Number(usageRates.marketing)).toFixed(2)} Credits</div>
             </div>
           </div>
 
@@ -387,8 +395,17 @@ export const Billing: React.FC = () => {
             <span className="text-slate-400 font-semibold uppercase block text-[10px]">Utility Messages</span>
             <div className="text-2xl font-black text-blue-400">{usage.utilitySent || 0}</div>
             <div className="text-slate-400 space-y-0.5 text-[11px]">
-              <div>Rate: 0.20 Credits / msg</div>
-              <div className="text-blue-400 font-bold">Total: {((usage.utilitySent || 0) * 0.20).toFixed(2)} Credits</div>
+              <div>Rate: {Number(usageRates.utility).toFixed(2)} Credits / msg</div>
+              <div className="text-blue-400 font-bold">Total: {((usage.utilitySent || 0) * Number(usageRates.utility)).toFixed(2)} Credits</div>
+            </div>
+          </div>
+
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
+            <span className="text-slate-400 font-semibold uppercase block text-[10px]">Authentication (OTP) Messages</span>
+            <div className="text-2xl font-black text-amber-400">{usage.authenticationSent || 0}</div>
+            <div className="text-slate-400 space-y-0.5 text-[11px]">
+              <div>Rate: {Number(usageRates.authentication).toFixed(2)} Credits / msg</div>
+              <div className="text-amber-400 font-bold">Total: {((usage.authenticationSent || 0) * Number(usageRates.authentication)).toFixed(2)} Credits</div>
             </div>
           </div>
 

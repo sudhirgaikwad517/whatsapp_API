@@ -32,6 +32,12 @@ export async function getOrganization(organizationId: string) {
         billingPhone: true,
         escalationTemplateId: true,
         slaReassignMinutes: true,
+        // Read-only here (set by the safety guards / superadmin) — the
+        // dashboard shows a banner while sending is paused.
+        messagingPausedAt: true,
+        messagingPausedUntil: true,
+        messagingPauseScope: true,
+        messagingPauseReason: true,
       },
     });
 

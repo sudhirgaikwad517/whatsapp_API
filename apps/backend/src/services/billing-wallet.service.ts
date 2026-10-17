@@ -1,7 +1,9 @@
+import crypto from 'crypto';
 import { PrismaClient, Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import { logger } from '../utils/logger.js';
-import { getTemplateSentCounts, getPricingRates } from './usage-metrics.service.js';
+import { AppError } from '../middlewares/error-handler.middleware.js';
+import { getTemplateSentCounts, getPricingRates, computeClientCharges } from './usage-metrics.service.js';
 
 type QueryableClient = PrismaClient | Prisma.TransactionClient;
 
@@ -65,18 +67,14 @@ export async function reconcileUnbilledUsage(organizationId: string, tx: Queryab
   // rate, and a rate decrease would silently "forgive" the difference with
   // no refund. Scoping the count to only messages sent after the last USAGE
   // debit means a rate change only ever affects usage billed going forward.
-  const lastUsageDebit = await tx.walletLedger.findFirst({
-    where: { organizationId, transactionType: 'DEBIT', referenceId: { startsWith: 'USAGE_' } },
-    orderBy: { createdAt: 'desc' },
-    select: { createdAt: true },
-  });
-
-  const { marketingSent, utilitySent } = await getTemplateSentCounts(tx, {
-    organizationId,
-    startDate: lastUsageDebit?.createdAt,
-  });
-  const rates = await getPricingRates(tx);
-  const unbilledCharges = Number((marketingSent * rates.marketingClientPrice + utilitySent * rates.utilityClientPrice).toFixed(2));
+  //
+  // The counted range is a fixed [lastCutoff, cutoff) and the ledger row is
+  // stamped with that same cutoff, so the next run starts exactly where this
+  // one stopped. Previously the count ran with no upper bound and the ledger
+  // row got its own (later) createdAt — any message saved in between was
+  // never counted by this run, and was then excluded from the next one too.
+  const cutoff = new Date();
+  const { unbilledCharges } = await computeUnbilledCharges(organizationId, tx, cutoff);
 
   if (unbilledCharges <= 0) return wallet;
 
@@ -97,12 +95,142 @@ export async function reconcileUnbilledUsage(organizationId: string, tx: Queryab
       amount: debitAmount,
       openingBalance: currentBalance,
       closingBalance: newBalanceAfterDebit,
-      referenceId: `USAGE_${Date.now()}`,
+      referenceId: `USAGE_${cutoff.getTime()}`,
       description: 'Messaging Usage Charges',
+      createdAt: cutoff,
     },
   });
 
   return updatedWallet;
+}
+
+/**
+ * Template usage sent since the last USAGE debit, priced at today's rates —
+ * i.e. what reconcileUnbilledUsage would debit if it ran right now.
+ */
+export async function computeUnbilledCharges(organizationId: string, client: QueryableClient, cutoff: Date = new Date()) {
+  const lastUsageDebit = await client.walletLedger.findFirst({
+    where: { organizationId, transactionType: 'DEBIT', referenceId: { startsWith: 'USAGE_' } },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  });
+
+  const counts = await getTemplateSentCounts(client, {
+    organizationId,
+    startDate: lastUsageDebit?.createdAt,
+    endDate: cutoff,
+  });
+  const rates = await getPricingRates(client);
+  return { unbilledCharges: computeClientCharges(counts, rates), lastUsageDebitAt: lastUsageDebit?.createdAt || null };
+}
+
+/**
+ * Commits pending usage to the ledger right now, under the wallet row lock.
+ * Called before anything deletes Message rows (Clear Chat, disappearing
+ * messages) — usage is billed by counting Message rows, so deleting a sent
+ * template before its usage was reconciled used to make it permanently free.
+ */
+export async function settleUnbilledUsage(organizationId: string) {
+  await getOrCreateWallet(organizationId);
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Wallet" WHERE "organizationId" = ${organizationId}::uuid FOR UPDATE`;
+    return reconcileUnbilledUsage(organizationId, tx);
+  });
+}
+
+// Reservations only bridge "balance checked" -> "Message row saved" (a
+// single Meta API call); anything still HELD after this is a crashed request
+// and stops counting against the balance.
+const RESERVATION_TTL_MS = 10 * 60 * 1000;
+// Reconciling inside the reservation lock keeps the unbilled-usage range (and
+// so the per-send count query) small for busy orgs, without writing a ledger
+// row for every single message.
+const IN_LOCK_RECONCILE_INTERVAL_MS = 5 * 60 * 1000;
+
+/**
+ * Real spendable balance: stored wallet balance, minus usage not yet debited,
+ * minus charges currently reserved by in-flight sends.
+ */
+export async function getSpendableBalance(organizationId: string, client: QueryableClient = prisma) {
+  const wallet = await client.wallet.findUnique({ where: { organizationId } });
+  if (!wallet) return { wallet: null, spendable: 0, unbilledCharges: 0, heldReservations: 0 };
+
+  const [{ unbilledCharges }, held] = await Promise.all([
+    computeUnbilledCharges(organizationId, client),
+    client.walletReservation.aggregate({
+      _sum: { reservedAmount: true },
+      where: { organizationId, status: 'HELD', expiresAt: { gt: new Date() } },
+    }),
+  ]);
+  const heldReservations = Number(held._sum.reservedAmount || 0);
+  const spendable = Number((Number(wallet.availableBalance) - unbilledCharges - heldReservations).toFixed(2));
+  return { wallet, spendable, unbilledCharges, heldReservations };
+}
+
+/**
+ * Checks the org can afford `amount` and holds it until the send finishes —
+ * call completeMessageCharge once the Message row is saved (from then on the
+ * normal usage count bills it) or releaseMessageCharge if the send failed.
+ * The check and the hold happen under the wallet row lock, so concurrent
+ * sends (parallel API calls, a campaign's 10 workers) can't each see the same
+ * balance and together overspend it. Returns null for a free message.
+ */
+export async function reserveMessageCharge(organizationId: string, amount: number): Promise<string | null> {
+  if (!(amount > 0)) return null;
+  await getOrCreateWallet(organizationId);
+
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Wallet" WHERE "organizationId" = ${organizationId}::uuid FOR UPDATE`;
+
+    const lastUsageDebit = await tx.walletLedger.findFirst({
+      where: { organizationId, transactionType: 'DEBIT', referenceId: { startsWith: 'USAGE_' } },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+    if (!lastUsageDebit || Date.now() - lastUsageDebit.createdAt.getTime() > IN_LOCK_RECONCILE_INTERVAL_MS) {
+      await reconcileUnbilledUsage(organizationId, tx);
+    }
+
+    const { wallet, spendable } = await getSpendableBalance(organizationId, tx);
+    if (!wallet) throw new AppError('Wallet not found.', 404, 'WALLET_NOT_FOUND');
+    if (wallet.isFrozen) {
+      throw new AppError('Your wallet is frozen. Please contact support.', 403, 'WALLET_FROZEN');
+    }
+    if (spendable < amount) {
+      throw new AppError(
+        `Insufficient wallet balance: this message costs ₹${amount.toFixed(2)} but only ₹${Math.max(0, spendable).toFixed(2)} is available. Please recharge your wallet.`,
+        402,
+        'INSUFFICIENT_BALANCE'
+      );
+    }
+
+    const reservation = await tx.walletReservation.create({
+      data: {
+        walletId: wallet.id,
+        organizationId,
+        messageReferenceId: `msg_${crypto.randomUUID()}`,
+        reservedAmount: new Prisma.Decimal(amount),
+        status: 'HELD',
+        expiresAt: new Date(Date.now() + RESERVATION_TTL_MS),
+      },
+      select: { id: true },
+    });
+    return reservation.id;
+  });
+}
+
+export async function completeMessageCharge(reservationId: string | null) {
+  if (!reservationId) return;
+  await prisma.walletReservation
+    .updateMany({ where: { id: reservationId, status: 'HELD' }, data: { status: 'COMPLETED' } })
+    .catch((err) => logger.error({ err, reservationId }, 'Failed to complete wallet reservation'));
+}
+
+export async function releaseMessageCharge(reservationId: string | null) {
+  if (!reservationId) return;
+  await prisma.walletReservation
+    .updateMany({ where: { id: reservationId, status: 'HELD' }, data: { status: 'RELEASED' } })
+    .catch((err) => logger.error({ err, reservationId }, 'Failed to release wallet reservation'));
 }
 
 /**
@@ -244,5 +372,33 @@ export function getPerMessageRate(category: string): number {
     case 'SERVICE':
     default:
       return 0.00; // Free / 24h session
+  }
+}
+
+/**
+ * Up-front check before launching a bulk send (campaign launch / resume).
+ * Only marketing and authentication templates are priced here — they're
+ * billed for every recipient, so the estimate is exact. Utility can be free
+ * per recipient (open service window), so it's left to the per-message
+ * reservation in campaign.worker instead of being over-estimated here.
+ */
+export async function assertCanAffordBulkSend(organizationId: string, templateCategory: string | null | undefined, recipientCount: number) {
+  const category = (templateCategory || '').toUpperCase();
+  if (recipientCount <= 0 || !['MARKETING', 'AUTHENTICATION'].includes(category)) return;
+
+  const rates = await getPricingRates(prisma);
+  const perMessage = category === 'MARKETING' ? rates.marketingClientPrice : rates.authenticationClientPrice;
+  const estimated = Number((perMessage * recipientCount).toFixed(2));
+  if (estimated <= 0) return;
+
+  await getOrCreateWallet(organizationId);
+  const { wallet, spendable } = await getSpendableBalance(organizationId);
+  if (wallet?.isFrozen) throw new AppError('Your wallet is frozen. Please contact support.', 403, 'WALLET_FROZEN');
+  if (spendable < estimated) {
+    throw new AppError(
+      `Insufficient wallet balance: this campaign needs ₹${estimated.toFixed(2)} (${recipientCount} × ₹${perMessage.toFixed(2)}) but only ₹${Math.max(0, spendable).toFixed(2)} is available. Please recharge your wallet or reduce the audience.`,
+      402,
+      'INSUFFICIENT_BALANCE'
+    );
   }
 }

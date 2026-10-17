@@ -51,6 +51,8 @@ export const CreateCampaignModal: React.FC<CreateCampaignModalProps> = ({ isOpen
   const [nameColIdx, setNameColIdx] = useState<number>(-1);
   const [emailColIdx, setEmailColIdx] = useState<number>(-1);
   const [saveContactsToCrm, setSaveContactsToCrm] = useState<boolean>(false);
+  // Required by the backend for MARKETING templates (stored as evidence).
+  const [consentConfirmed, setConsentConfirmed] = useState<boolean>(false);
   const [csvFileName, setCsvFileName] = useState<string>('');
   const [isBatchEnabled, setIsBatchEnabled] = useState<boolean>(true);
   const [batchSize, setBatchSize] = useState<number>(50);
@@ -162,6 +164,7 @@ export const CreateCampaignModal: React.FC<CreateCampaignModalProps> = ({ isOpen
 
   // Extract variables like {{1}}, {{2}} from selected template body
   const selectedTemplate = templates?.find((t: any) => t.id === templateId);
+  const isMarketingTemplate = String(selectedTemplate?.category || '').toUpperCase() === 'MARKETING';
   const bodyComp = (selectedTemplate?.components as any[])?.find((c) => c.type === 'BODY' || c.type === 'body');
   const bodyText = bodyComp?.text || '';
   const rawVars: string[] = Array.from(
@@ -271,13 +274,14 @@ export const CreateCampaignModal: React.FC<CreateCampaignModalProps> = ({ isOpen
         variableMapping,
         campaignKnowledgeBase: campaignKnowledgeBase.trim() || undefined,
         triggerFlowId: triggerFlowId || undefined,
+        consentConfirmed: isMarketingTemplate ? consentConfirmed : undefined,
       });
       return res.data.data;
     },
     onSuccess: (campaign: any) => {
       queryClient.invalidateQueries({ queryKey: ['campaigns'] });
       if (campaign?.skippedCsvRowCount > 0) {
-        toast.warning(`${campaign.skippedCsvRowCount} row(s) skipped — invalid phone number after CSV parsing`, {
+        toast.warning(`${campaign.skippedCsvRowCount} row(s) skipped — not a valid WhatsApp number (needs country code + full 10-digit number)`, {
           description: campaign.skippedCsvRowSamples?.length ? `e.g. "${campaign.skippedCsvRowSamples.join('", "')}"` : undefined,
         });
       }
@@ -294,6 +298,7 @@ export const CreateCampaignModal: React.FC<CreateCampaignModalProps> = ({ isOpen
       setNameColIdx(-1);
       setEmailColIdx(-1);
       setSaveContactsToCrm(false);
+      setConsentConfirmed(false);
       setCsvFileName('');
       setIsBatchEnabled(true);
       setBatchSize(50);
@@ -858,15 +863,35 @@ export const CreateCampaignModal: React.FC<CreateCampaignModalProps> = ({ isOpen
                     <span className="text-[11px] text-slate-400">
                       Save these contacts to Contacts CRM.{' '}
                       <span className="text-slate-500">
-                        Uncheck for a one-off send (e.g. a purchased/rented list) — recipients still receive the
-                        message and delivery is still tracked, but new contacts from this file won't show up in
-                        your saved Contacts list. Existing CRM contacts are never removed.
+                        Uncheck to keep new numbers from this file out of your saved Contacts list — recipients still
+                        receive the message and delivery is still tracked. Existing CRM contacts are never removed.
+                        Only upload people who opted in to hear from you — never a purchased or rented list.
                       </span>
                     </span>
                   </label>
                 </div>
               )}
             </div>
+          )}
+
+          {isMarketingTemplate && (
+            <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-500/5 border border-amber-500/20 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={consentConfirmed}
+                onChange={(e) => setConsentConfirmed(e.target.checked)}
+                className="mt-0.5 accent-emerald-500"
+              />
+              <span className="text-[11px] text-slate-300 leading-relaxed">
+                <strong className="text-amber-300">I confirm every contact in this audience opted in</strong> to receive
+                WhatsApp marketing messages from my business (e.g. signed up on my website, gave their number at my
+                store, or messaged us first). No purchased, rented or scraped lists.{' '}
+                <span className="text-slate-500">
+                  Messaging people who didn't opt in is the #1 reason WhatsApp permanently bans a number. Your
+                  confirmation is recorded with this campaign.
+                </span>
+              </span>
+            </label>
           )}
 
           <div className="pt-2 flex justify-end space-x-3 border-t border-slate-800">
@@ -884,6 +909,7 @@ export const CreateCampaignModal: React.FC<CreateCampaignModalProps> = ({ isOpen
                 !name ||
                 !templateId ||
                 missingRequiredHeader ||
+                (isMarketingTemplate && !consentConfirmed) ||
                 (audienceSource === 'CSV' && csvContacts.length === 0) ||
                 (audienceSource === 'REPEAT' && (isLoadingRepeatAudience || !repeatAudience?.count))
               }

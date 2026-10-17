@@ -3,6 +3,14 @@ import { ConversationStatus } from '@prisma/client';
 import { sendMetaOutboundMessage } from './meta-whatsapp.service.js';
 import { AppError } from '../middlewares/error-handler.middleware.js';
 import { env } from '../config/env.js';
+import { reserveMessageCharge, completeMessageCharge, releaseMessageCharge, settleUnbilledUsage } from './billing-wallet.service.js';
+import { estimateTemplateCharge } from './usage-metrics.service.js';
+import {
+  assertOrgCanSendTemplate,
+  assertMarketingContentAllowed,
+  assertTemplateRecipientCapacity,
+  marketingFrequencyBlock,
+} from './messaging-safety.service.js';
 
 export interface Requester {
   id: string;
@@ -29,6 +37,25 @@ function assertConversationAccess(conversation: { assignedAgentId: string | null
  * updateMany (not update-by-id) so the claim is atomic: if two agents reply
  * to the same unassigned chat in the same instant, only the first commits.
  */
+/**
+ * Meta only accepts free-form (non-template) messages while the customer
+ * service window is open, i.e. within 24h of the customer's last inbound
+ * message. windowExpiresAt is set only by inbound messages (webhook.worker),
+ * so a conversation that has never received one (null) is closed too — the
+ * old check treated null as open, letting a free-form send to a contact
+ * who'd never messaged in "succeed" here and then fail asynchronously at Meta.
+ */
+function assertServiceWindowOpen(conversation: { windowExpiresAt: Date | null }) {
+  if (env.NODE_ENV !== 'production') return;
+  if (!conversation.windowExpiresAt || conversation.windowExpiresAt < new Date()) {
+    throw new AppError(
+      'The 24-hour customer service window has expired. You must use an approved WhatsApp Template message to re-engage this contact.',
+      400,
+      'SERVICE_WINDOW_EXPIRED'
+    );
+  }
+}
+
 async function claimConversationIfUnassigned(conversationId: string, actingAgent?: Requester): Promise<void> {
   if (!actingAgent) return;
   // Setting assignedAgentId alone is enough — webhook.worker.ts's AI-routing
@@ -220,14 +247,7 @@ export async function sendOutboundTextMessage(
   if (!conversation) throw new AppError('Conversation not found.', 404, 'CONVERSATION_NOT_FOUND');
   if (actingAgent) assertConversationAccess(conversation, actingAgent);
 
-  // Check 24-hour service window expiry for free-form customer text messages (enforced in production)
-  if (env.NODE_ENV === 'production' && conversation.windowExpiresAt && conversation.windowExpiresAt < new Date()) {
-    throw new AppError(
-      'The 24-hour customer service window has expired. You must use an approved WhatsApp Template message to re-engage this contact.',
-      400,
-      'SERVICE_WINDOW_EXPIRED'
-    );
-  }
+  assertServiceWindowOpen(conversation);
 
   // Send via Meta Graph API
   const metaRes = await sendMetaOutboundMessage(organizationId, conversation.contact.phoneNumber, {
@@ -249,8 +269,11 @@ export async function sendOutboundTextMessage(
     },
   });
 
-  // Update conversation last snippet, 24h window expiry, and first response time (FRT)
-  const extendedWindow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  // Update conversation last snippet and first response time (FRT). The
+  // service window is deliberately NOT extended here — only an inbound
+  // customer message opens/extends it on Meta's side; extending it on our
+  // own outbound sends made the window check above pass for chats Meta
+  // would actually reject.
   const frtMs = (!(conversation as any).firstResponseTimeMs && conversation.createdAt)
     ? Math.max(0, Date.now() - new Date(conversation.createdAt).getTime())
     : undefined;
@@ -262,7 +285,6 @@ export async function sendOutboundTextMessage(
     data: {
       lastMessageSnippet: text.slice(0, 100),
       lastMessageAt: new Date(),
-      windowExpiresAt: extendedWindow,
       ...(frtMs !== undefined ? { firstResponseTimeMs: frtMs } : {}),
     },
   });
@@ -385,6 +407,9 @@ export async function clearConversationMessages(organizationId: string, conversa
   if (!conversation) throw new AppError('Conversation not found.', 404, 'CONVERSATION_NOT_FOUND');
   if (requester) assertConversationAccess(conversation, requester);
 
+  // Usage is billed by counting Message rows — commit any not-yet-debited
+  // usage first, or clearing a chat would make its sent templates free.
+  await settleUnbilledUsage(organizationId);
   await prisma.message.deleteMany({ where: { conversationId } });
 
   const updated = await prisma.conversation.update({
@@ -507,18 +532,6 @@ export async function sendOutboundTemplateMessage(
   if (!conversation) throw new AppError('Conversation not found.', 404, 'CONVERSATION_NOT_FOUND');
   if (actingAgent) assertConversationAccess(conversation, actingAgent);
 
-  // Send via Meta Graph API
-  const templatePayload = {
-    name: templateName,
-    language: { code: language },
-    components: components.length ? components : undefined,
-  };
-
-  const metaRes = await sendMetaOutboundMessage(organizationId, conversation.contact.phoneNumber, {
-    type: 'template',
-    template: templatePayload,
-  });
-
   // Snapshot the template's category at send time, scoped to the exact WABA
   // + language this message actually used — usage-metrics.service.ts's
   // billing/telemetry count reads this first (falling back to a live
@@ -527,34 +540,75 @@ export async function sendOutboundTemplateMessage(
   // template on more than one WhatsApp number or in more than one language,
   // and a template's category being reassigned by Meta later silently
   // rewriting the price of every historical message ever sent under that name.
+  // Looked up before sending (not after) so the wallet check below can price
+  // the message by its real category.
   const templateRow = await prisma.template.findFirst({
     where: { whatsappAccountId: conversation.whatsappAccountId, name: templateName, language },
-    select: { category: true },
+    select: { category: true, components: true },
   });
 
-  // Save to database
-  const message = await prisma.message.create({
-    data: {
-      organizationId,
-      conversationId,
-      wamid: metaRes.wamid,
-      direction: 'OUTBOUND',
-      type: 'TEMPLATE',
-      content: { templateName, components, templateCategory: templateRow?.category || null },
-      status: 'SENT',
-      sentAt: new Date(),
-    },
-  });
+  // Same policy gates a campaign goes through — a one-off template from the
+  // Inbox or the Developer API is a business-initiated message too.
+  await assertOrgCanSendTemplate(organizationId, templateRow?.category);
+  if ((templateRow?.category || '').toUpperCase() === 'MARKETING') {
+    await assertMarketingContentAllowed(organizationId, {
+      name: templateName,
+      category: templateRow!.category,
+      components: templateRow!.components,
+    });
+    if (conversation.contact.isOptedIn === false) {
+      throw new AppError('This contact has opted out of marketing messages.', 403, 'CONTACT_OPTED_OUT');
+    }
+    const capped = await marketingFrequencyBlock(conversationId);
+    if (capped) throw new AppError(capped, 429, 'FREQUENCY_CAPPED');
+  }
+  await assertTemplateRecipientCapacity(organizationId, 1);
 
-  // Update conversation last snippet & extend window expiry by 24h
-  const extendedWindow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  // Template messages cost money — hold the charge before sending so an
+  // empty wallet blocks the send instead of silently going negative.
+  const charge = await estimateTemplateCharge(prisma, templateRow?.category, conversationId);
+  const reservationId = await reserveMessageCharge(organizationId, charge);
+
+  let message;
+  try {
+    const templatePayload = {
+      name: templateName,
+      language: { code: language },
+      components: components.length ? components : undefined,
+    };
+
+    const metaRes = await sendMetaOutboundMessage(organizationId, conversation.contact.phoneNumber, {
+      type: 'template',
+      template: templatePayload,
+    });
+
+    message = await prisma.message.create({
+      data: {
+        organizationId,
+        conversationId,
+        wamid: metaRes.wamid,
+        direction: 'OUTBOUND',
+        type: 'TEMPLATE',
+        content: { templateName, language, components, templateCategory: templateRow?.category || null },
+        status: 'SENT',
+        sentAt: new Date(),
+      },
+    });
+  } catch (err) {
+    await releaseMessageCharge(reservationId);
+    throw err;
+  }
+  // From here the Message row itself is what usage billing counts.
+  await completeMessageCharge(reservationId);
+
+  // A template does not open the customer service window (only the
+  // customer replying does), so windowExpiresAt is left untouched.
   await claimConversationIfUnassigned(conversationId, actingAgent);
   await prisma.conversation.update({
     where: { id: conversationId },
     data: {
       lastMessageSnippet: `[Template: ${templateName}]`,
       lastMessageAt: new Date(),
-      windowExpiresAt: extendedWindow,
     },
   });
 
@@ -583,13 +637,7 @@ export async function sendOutboundMediaMessage(
   // message only showed as failed later via an async delivery-status
   // webhook — easy to miss, and by then the agent had already moved on
   // thinking it was sent.
-  if (env.NODE_ENV === 'production' && conversation.windowExpiresAt && conversation.windowExpiresAt < new Date()) {
-    throw new AppError(
-      'The 24-hour customer service window has expired. You must use an approved WhatsApp Template message to re-engage this contact.',
-      400,
-      'SERVICE_WINDOW_EXPIRED'
-    );
-  }
+  assertServiceWindowOpen(conversation);
 
   // Actually dispatch via the Meta Graph API — this previously just wrote a
   // Message row with a fabricated wamid and never sent anything to WhatsApp.
@@ -599,8 +647,6 @@ export async function sendOutboundMediaMessage(
     filename: mediaPayload.filename,
     caption: mediaPayload.caption,
   });
-
-  const extendedWindow = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
   const message = await prisma.message.create({
     data: {
@@ -625,7 +671,6 @@ export async function sendOutboundMediaMessage(
     data: {
       lastMessageSnippet: `[${mediaPayload.type}] ${mediaPayload.filename || ''}`.trim(),
       lastMessageAt: new Date(),
-      windowExpiresAt: extendedWindow,
     },
   });
 

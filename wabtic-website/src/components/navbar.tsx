@@ -46,7 +46,7 @@ export function Navbar({ currentTab, onNavigate }: NavbarProps) {
     { id: 'features', label: 'Workflows' },
     { id: 'solutions', label: 'Analytics' },
     { id: 'pricing', label: 'Pricing' },
-    { id: 'docs', label: 'Settings' },
+    { id: 'docs', label: 'API Docs' },
   ];
 
   const companyLinks: { id: NavTab; label: string; icon: any }[] = [

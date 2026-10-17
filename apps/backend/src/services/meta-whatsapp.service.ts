@@ -3,6 +3,7 @@ import { env } from '../config/env.js';
 import { encryptToken, decryptToken } from '../utils/encryption.js';
 import { AppError } from '../middlewares/error-handler.middleware.js';
 import { logger } from '../utils/logger.js';
+import { assertMarketingContentAllowed, handleMetaErrorCode } from './messaging-safety.service.js';
 
 /**
  * Classifies a Meta send failure as worth retrying (transient — rate limits,
@@ -178,6 +179,14 @@ export async function sendMetaOutboundMessage(
     interactive?: any;
   }
 ) {
+  // Suspension used to only block dashboard requests (tenantContext) — the
+  // campaign worker, AI/flow auto-replies and the Developer API could still
+  // send for a suspended org. Every outbound message goes through here.
+  const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { isSuspended: true } });
+  if (org?.isSuspended) {
+    throw new AppError('This organization is suspended. Messaging is disabled.', 403, 'ORG_SUSPENDED');
+  }
+
   const waAccount = await prisma.whatsappAccount.findFirst({
     where: { organizationId, deletedAt: null },
   });
@@ -226,11 +235,17 @@ export async function sendMetaOutboundMessage(
 
   if (!response.ok) {
     logger.error({ resData, toPhoneNumber }, 'Meta Graph API message dispatch error');
-    throw new AppError(
+    const metaErrorCode = resData.error?.code;
+    // An account-level error (locked, policy block, spam limit) pauses the
+    // org right here — this is the one function every sender goes through.
+    await handleMetaErrorCode(organizationId, metaErrorCode);
+    const error = new AppError(
       resData.error?.message || 'Failed to send message via WhatsApp Meta API.',
       response.status,
       'META_MESSAGE_FAILED'
     );
+    (error as AppError & { metaErrorCode?: string }).metaErrorCode = metaErrorCode !== undefined ? String(metaErrorCode) : undefined;
+    throw error;
   }
 
   const wamid = resData.messages?.[0]?.id;
@@ -426,6 +441,10 @@ export async function createMetaTemplate(organizationId: string, input: CreateTe
     language: input.language || 'en_US',
     components,
   };
+
+  // Block high-risk marketing content before it's ever submitted — Meta
+  // approving a template does not mean sending it is safe for the WABA.
+  await assertMarketingContentAllowed(organizationId, { name: cleanName, category: payload.category, components });
 
   const decryptedToken = decryptToken(waAccount.encryptedAccessToken);
   const url = `${env.META_GRAPH_BASE_URL}/${env.META_API_VERSION}/${waAccount.wabaId}/message_templates`;
@@ -638,6 +657,8 @@ export async function editMetaTemplate(organizationId: string, templateId: strin
   if (input.buttons && input.buttons.length > 0) {
     components.push(buildMetaButtonsComponent(input.buttons));
   }
+
+  await assertMarketingContentAllowed(organizationId, { name: template.name, category: template.category, components });
 
   const decryptedToken = decryptToken(template.whatsappAccount.encryptedAccessToken);
   const url = `${env.META_GRAPH_BASE_URL}/${env.META_API_VERSION}/${template.metaTemplateId}`;

@@ -106,3 +106,21 @@ export const disappearingMessagesQueue = new Queue('disappearing-messages', {
     attempts: 2,
   },
 });
+
+/**
+ * Developer Webhook Queue — delivers Developer API events (message.status,
+ * message.received) to each org's own configured webhook URL, retried with
+ * backoff so a briefly-down customer server doesn't lose events.
+ */
+export const developerWebhookQueue = new Queue('developer-webhooks', {
+  connection: createRedisConnection(),
+  defaultJobOptions: {
+    removeOnComplete: 1000,
+    removeOnFail: 5000,
+    attempts: 6,
+    backoff: {
+      type: 'exponential',
+      delay: 5000, // 5s → 10s → 20s → 40s → 80s
+    },
+  },
+});

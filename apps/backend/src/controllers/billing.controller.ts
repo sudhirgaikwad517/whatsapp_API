@@ -4,7 +4,7 @@ import * as BillingService from '../services/billing-wallet.service.js';
 import * as PaymentWebhookService from '../services/payment-webhook.service.js';
 import { verifyAndFetchCapturedAmount } from '../services/razorpay.service.js';
 import { computePlanQuote } from '../services/plan-pricing.service.js';
-import { getTemplateSentCounts, getPricingRates } from '../services/usage-metrics.service.js';
+import { getTemplateSentCounts, getPricingRates, computeClientCharges } from '../services/usage-metrics.service.js';
 import { createInvoiceRecord } from '../services/invoice.service.js';
 import { prisma } from '../config/database.js';
 import { AppError } from '../middlewares/error-handler.middleware.js';
@@ -72,18 +72,23 @@ export async function getWalletDetails(req: AuthenticatedRequest, res: Response,
       }),
     ]);
 
-    const { marketingSent, utilitySent } = await getTemplateSentCounts(prisma, { organizationId: orgId });
+    const counts = await getTemplateSentCounts(prisma, { organizationId: orgId });
+    const { marketingSent, utilitySent, authenticationSent } = counts;
     const rates = await getPricingRates(prisma);
-    const calculatedCharges = Number((marketingSent * rates.marketingClientPrice + utilitySent * rates.utilityClientPrice).toFixed(2));
+    const calculatedCharges = computeClientCharges(counts, rates);
     const ledgerDebits = Number(ledgerDebitsSum._sum?.amount || 0);
     
     // Total Billed Charges should reflect actual usage costs
     const totalChargesBilled = Math.max(ledgerDebits, calculatedCharges);
 
-    // Calculate net spendable balance (deducting usage charges if not yet committed to ledger)
-    const dbBalance = Number(wallet.availableBalance || 0);
-    const unbilledCharges = calculatedCharges > ledgerDebits ? calculatedCharges - ledgerDebits : 0;
-    const netBalance = Number((dbBalance - unbilledCharges).toFixed(2));
+    // Spendable balance from the same function the send-time balance check
+    // uses, so the number shown here is exactly what a send is allowed to
+    // spend. (This used to be "lifetime usage at today's rates minus every
+    // DEBIT/MANUAL_DEBIT ever", which counted manual debits as usage and
+    // re-priced history after a rate change — it could disagree with the
+    // real ledger balance in either direction.)
+    const { spendable } = await BillingService.getSpendableBalance(orgId);
+    const netBalance = spendable;
 
     res.status(200).json({
       success: true,
@@ -98,6 +103,12 @@ export async function getWalletDetails(req: AuthenticatedRequest, res: Response,
         usage: {
           marketingSent,
           utilitySent,
+          authenticationSent,
+          rates: {
+            marketing: rates.marketingClientPrice,
+            utility: rates.utilityClientPrice,
+            authentication: rates.authenticationClientPrice,
+          },
           serviceCount: inboundCount,
           totalChargesBilled,
         },

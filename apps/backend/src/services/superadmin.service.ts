@@ -6,7 +6,8 @@ import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
 import { AppError } from '../middlewares/error-handler.middleware.js';
 import { logger } from '../utils/logger.js';
-import { getTemplateSentCounts, getPricingRates } from './usage-metrics.service.js';
+import { getTemplateSentCounts, getPricingRates, computeClientCharges, computeMetaCost } from './usage-metrics.service.js';
+import { getSpendableBalance } from './billing-wallet.service.js';
 import { encryptToken } from '../utils/encryption.js';
 import { sendMail, buildPasswordResetEmail } from '../utils/mailer.js';
 
@@ -199,6 +200,7 @@ export async function getExecutiveDashboardKpi(timeRange: string = 'all') {
   const metaAnalytics = {
     metaDeliveredMarketing: 0,
     metaDeliveredUtility: 0,
+    metaDeliveredAuthentication: 0,
     metaDeliveredService: 0,
     actualMetaCostInINR: 0,
   };
@@ -212,15 +214,17 @@ export async function getExecutiveDashboardKpi(timeRange: string = 'all') {
 
     const inboundCount = await prisma.message.count({ where: { direction: 'INBOUND', ...dateFilter } });
 
-    const { marketingSent, utilitySent: finalUtilityCount } = await getTemplateSentCounts(prisma, { startDate });
+    const { marketingSent, utilitySent: finalUtilityCount, authenticationSent } = await getTemplateSentCounts(prisma, { startDate });
 
     metaAnalytics.metaDeliveredMarketing = marketingSent;
     metaAnalytics.metaDeliveredUtility = finalUtilityCount;
+    metaAnalytics.metaDeliveredAuthentication = authenticationSent;
     metaAnalytics.metaDeliveredService = inboundCount;
 
     let liveCostSum = 0;
     let liveMarketingCount = 0;
     let liveUtilityCount = 0;
+    let liveAuthenticationCount = 0;
     let liveServiceCount = 0;
     let gotLiveData = false;
 
@@ -257,6 +261,7 @@ export async function getExecutiveDashboardKpi(timeRange: string = 'all') {
             const count = Number(dp.conversation || 0);
             if (category === 'MARKETING') liveMarketingCount += count;
             else if (category === 'UTILITY') liveUtilityCount += count;
+            else if (category === 'AUTHENTICATION' || category === 'AUTHENTICATION_INTERNATIONAL') liveAuthenticationCount += count;
             else if (category === 'SERVICE') liveServiceCount += count;
           }
           // Only trust this as real data if it actually resolved to a
@@ -266,7 +271,7 @@ export async function getExecutiveDashboardKpi(timeRange: string = 'all') {
           // dropped, etc.) would otherwise silently zero out an otherwise-
           // correct DB-derived fallback below, which is worse than not
           // having "live" data at all.
-          if (liveMarketingCount > 0 || liveUtilityCount > 0 || liveServiceCount > 0 || liveCostSum > 0) {
+          if (liveMarketingCount > 0 || liveUtilityCount > 0 || liveAuthenticationCount > 0 || liveServiceCount > 0 || liveCostSum > 0) {
             gotLiveData = true;
           }
         } catch {
@@ -278,17 +283,30 @@ export async function getExecutiveDashboardKpi(timeRange: string = 'all') {
     if (gotLiveData) {
       metaAnalytics.metaDeliveredMarketing = liveMarketingCount;
       metaAnalytics.metaDeliveredUtility = liveUtilityCount;
+      metaAnalytics.metaDeliveredAuthentication = liveAuthenticationCount;
       metaAnalytics.metaDeliveredService = liveServiceCount;
     }
 
     metaAnalytics.actualMetaCostInINR = gotLiveData
       ? Number(liveCostSum.toFixed(2))
-      : Number((metaAnalytics.metaDeliveredMarketing * rates.marketingMetaCost + metaAnalytics.metaDeliveredUtility * rates.utilityMetaCost).toFixed(2));
+      : computeMetaCost(
+          {
+          marketingSent: metaAnalytics.metaDeliveredMarketing,
+          utilitySent: metaAnalytics.metaDeliveredUtility,
+          authenticationSent: metaAnalytics.metaDeliveredAuthentication,
+        },
+          rates
+        );
   } catch {
     // Graceful fallback
   }
 
-  const clientBilledCalculated = Number((metaAnalytics.metaDeliveredMarketing * rates.marketingClientPrice + metaAnalytics.metaDeliveredUtility * rates.utilityClientPrice).toFixed(2));
+  const kpiCounts = {
+    marketingSent: metaAnalytics.metaDeliveredMarketing,
+    utilitySent: metaAnalytics.metaDeliveredUtility,
+    authenticationSent: metaAnalytics.metaDeliveredAuthentication,
+  };
+  const clientBilledCalculated = computeClientCharges(kpiCounts, rates);
   const totalBilledUsage = Math.max(billedUsageSum, clientBilledCalculated);
   
   const planRevenue = Number(planInvoicesSum._sum.grandTotal || 0);
@@ -305,7 +323,7 @@ export async function getExecutiveDashboardKpi(timeRange: string = 'all') {
   // Exact Meta Payable Liability & Real Net Platform Profit Margin
   const metaPayable = metaAnalytics.actualMetaCostInINR > 0
     ? metaAnalytics.actualMetaCostInINR
-    : Number((metaAnalytics.metaDeliveredMarketing * rates.marketingMetaCost + metaAnalytics.metaDeliveredUtility * rates.utilityMetaCost).toFixed(2));
+    : computeMetaCost(kpiCounts, rates);
 
   // Meta cost is a COGS against messaging revenue ONLY — it has nothing to
   // do with Plans or AI Credits revenue, which carry no Meta messaging cost
@@ -443,17 +461,18 @@ export async function getOrganizationsList(options: { page?: number; limit?: num
         }),
       ]);
 
-      const { marketingSent, utilitySent } = await getTemplateSentCounts(prisma, { organizationId: org.id });
+      const counts = await getTemplateSentCounts(prisma, { organizationId: org.id });
+      const { marketingSent, utilitySent, authenticationSent } = counts;
 
       // DB-derived estimate only — this list can return up to `limit` rows,
       // so a live per-row Meta Graph API call here (as this used to do)
       // meant up to `limit` outbound HTTP requests on every single page
       // load. Live Meta data for one specific org is available on demand via
       // "View Meta Breakdown" (getOrganizationFinancialDetails) instead.
-      const metaCost = Number((marketingSent * rates.marketingMetaCost + utilitySent * rates.utilityMetaCost).toFixed(2));
+      const metaCost = computeMetaCost(counts, rates);
 
       // Client Billed: Use actual WalletLedger debit sum if available, else calculate at Prowexa Rates
-      const calculatedCharges = Number((marketingSent * rates.marketingClientPrice + utilitySent * rates.utilityClientPrice).toFixed(2));
+      const calculatedCharges = computeClientCharges(counts, rates);
       const ledgerDebits = Number(ledgerDebitsSum._sum?.amount || 0);
       const clientBilled = Math.max(ledgerDebits, calculatedCharges);
 
@@ -463,9 +482,9 @@ export async function getOrganizationsList(options: { page?: number; limit?: num
       // not one that should silently read as ₹0.00 profit.
       const markupProfit = Number((clientBilled - metaCost).toFixed(2));
 
-      const dbBalance = Number(org.wallet?.availableBalance || 0);
-      const unbilledCharges = clientBilled > ledgerDebits ? clientBilled - ledgerDebits : 0;
-      const netBalance = dbBalance - unbilledCharges;
+      // Same spendable-balance figure the org itself sees and that the
+      // send-time balance check enforces.
+      const netBalance = org.wallet ? (await getSpendableBalance(org.id)).spendable : 0;
 
       return {
         ...org,
@@ -481,6 +500,7 @@ export async function getOrganizationsList(options: { page?: number; limit?: num
           clientBilled,
           marketingSent,
           utilitySent,
+          authenticationSent,
         },
       };
     })
@@ -858,15 +878,17 @@ export async function getOrganizationFinancialDetails(organizationId: string) {
     }),
   ]);
 
-  const { marketingSent, utilitySent } = await getTemplateSentCounts(prisma, { organizationId: org.id });
+  const { marketingSent, utilitySent, authenticationSent } = await getTemplateSentCounts(prisma, { organizationId: org.id });
   const rates = await getPricingRates(prisma);
   const marketingMetaCost = Number((marketingSent * rates.marketingMetaCost).toFixed(2));
   const utilityMetaCost = Number((utilitySent * rates.utilityMetaCost).toFixed(2));
-  const totalMetaCost = Number((marketingMetaCost + utilityMetaCost).toFixed(2));
+  const authenticationMetaCost = Number((authenticationSent * rates.authenticationMetaCost).toFixed(2));
+  const totalMetaCost = Number((marketingMetaCost + utilityMetaCost + authenticationMetaCost).toFixed(2));
 
   const marketingClientBilled = Number((marketingSent * rates.marketingClientPrice).toFixed(2));
   const utilityClientBilled = Number((utilitySent * rates.utilityClientPrice).toFixed(2));
-  const totalClientBilled = Number((marketingClientBilled + utilityClientBilled).toFixed(2));
+  const authenticationClientBilled = Number((authenticationSent * rates.authenticationClientPrice).toFixed(2));
+  const totalClientBilled = Number((marketingClientBilled + utilityClientBilled + authenticationClientBilled).toFixed(2));
 
   const netProfit = Number((totalClientBilled - totalMetaCost).toFixed(2));
 
@@ -898,6 +920,14 @@ export async function getOrganizationFinancialDetails(organizationId: string) {
         clientBilled: utilityClientBilled,
         profit: Number((utilityClientBilled - utilityMetaCost).toFixed(2)),
       },
+      authentication: {
+        count: authenticationSent,
+        metaRate: rates.authenticationMetaCost,
+        metaCost: authenticationMetaCost,
+        clientRate: rates.authenticationClientPrice,
+        clientBilled: authenticationClientBilled,
+        profit: Number((authenticationClientBilled - authenticationMetaCost).toFixed(2)),
+      },
       service: {
         count: inboundCount,
         metaRate: 0.00,
@@ -910,7 +940,7 @@ export async function getOrganizationFinancialDetails(organizationId: string) {
         totalMetaCost,
         totalClientBilled,
         netProfit,
-        paidMessagesCount: marketingSent + utilitySent,
+        paidMessagesCount: marketingSent + utilitySent + authenticationSent,
         freeServiceCount: inboundCount,
       },
     },
@@ -980,3 +1010,59 @@ export async function updateSystemSettings(data: any) {
   return settings;
 }
 
+
+/**
+ * Superadmin controls for the messaging safety guards (see
+ * messaging-safety.service.ts): lift an automatic pause after reviewing the
+ * account, override the daily recipient cap, and approve a reviewed
+ * business for content on the high-risk list. Every change is audit-logged.
+ */
+export async function updateMessagingSafety(
+  organizationId: string,
+  input: { resume?: boolean; dailyMarketingLimit?: number | null; highRiskContentApproved?: boolean },
+  actorAdminId?: string,
+  ipAddress?: string
+) {
+  await assertOrganizationExists(organizationId);
+
+  const data: Record<string, unknown> = {};
+  if (input.resume) {
+    Object.assign(data, { messagingPausedAt: null, messagingPausedUntil: null, messagingPauseScope: null, messagingPauseReason: null });
+  }
+  if (input.dailyMarketingLimit !== undefined) {
+    const limit = input.dailyMarketingLimit === null ? null : Math.floor(Number(input.dailyMarketingLimit));
+    if (limit !== null && (!Number.isFinite(limit) || limit < 0 || limit > 100000)) {
+      throw new AppError('dailyMarketingLimit must be between 0 and 100000, or null for automatic.', 400, 'INVALID_LIMIT');
+    }
+    data.dailyMarketingLimit = limit;
+  }
+  if (input.highRiskContentApproved !== undefined) data.highRiskContentApproved = Boolean(input.highRiskContentApproved);
+  if (Object.keys(data).length === 0) throw new AppError('Nothing to update.', 400, 'NOTHING_TO_UPDATE');
+
+  const updated = await prisma.organization.update({
+    where: { id: organizationId },
+    data,
+    select: {
+      id: true,
+      messagingPausedAt: true,
+      messagingPausedUntil: true,
+      messagingPauseScope: true,
+      messagingPauseReason: true,
+      dailyMarketingLimit: true,
+      highRiskContentApproved: true,
+    },
+  });
+
+  await prisma.superAdminAuditLog.create({
+    data: {
+      actorAdminId,
+      targetOrganizationId: organizationId,
+      action: 'UPDATE_MESSAGING_SAFETY',
+      resource: 'Organization',
+      details: input as any,
+      ipAddress: ipAddress || '127.0.0.1',
+    },
+  });
+
+  return updated;
+}

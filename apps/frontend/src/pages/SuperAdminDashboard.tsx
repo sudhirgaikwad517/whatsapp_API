@@ -262,6 +262,61 @@ export const SuperAdminDashboard: React.FC = () => {
     },
   });
 
+  // Messaging safety (auto-pause, daily cap, high-risk content approval)
+  const safetyMutation = useMutation({
+    mutationFn: async ({ orgId, body }: { orgId: string; body: Record<string, unknown> }) => {
+      const res = await apiClient.patch(`/superadmin/organizations/${orgId}/messaging-safety`, body);
+      return res.data.data;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['superadmin-orgs'] });
+      toast.success('Messaging safety settings updated.');
+    },
+    onError: (err: any) => {
+      toast.error('Failed to update messaging safety', { description: err?.response?.data?.error?.message || err.message });
+    },
+  });
+
+  const isMessagingPaused = (org: any) =>
+    Boolean(org.messagingPausedAt) && (!org.messagingPausedUntil || new Date(org.messagingPausedUntil) > new Date());
+
+  const handleResumeMessaging = async (org: any) => {
+    const ok = await confirmAction({
+      title: `Resume messaging for "${org.name}"?`,
+      message: `Paused because: ${org.messagingPauseReason || 'unknown'}. Only resume after you've confirmed the cause is fixed — repeated violations get the whole Meta business portfolio banned.`,
+      confirmLabel: 'Resume',
+      danger: true,
+    });
+    if (ok) safetyMutation.mutate({ orgId: org.id, body: { resume: true } });
+  };
+
+  const handleToggleHighRisk = async (org: any) => {
+    const approve = !org.highRiskContentApproved;
+    const ok = await confirmAction({
+      title: approve ? `Approve high-risk content for "${org.name}"?` : `Revoke high-risk approval for "${org.name}"?`,
+      message: approve
+        ? 'Only approve after verifying the business (e.g. SEBI registration) and that its templates make no misleading claims. Marketing with trading/crypto/guaranteed-return content is a top reason for WhatsApp bans.'
+        : 'Marketing templates with high-risk content will be blocked again for this organization.',
+      confirmLabel: approve ? 'Approve' : 'Revoke',
+      danger: approve,
+    });
+    if (ok) safetyMutation.mutate({ orgId: org.id, body: { highRiskContentApproved: approve } });
+  };
+
+  const handleSetDailyLimit = (org: any) => {
+    const input = window.prompt(
+      `Daily template recipient limit for "${org.name}" (rolling 24h). Leave empty for automatic (80% of Meta tier, max 250 for numbers under 14 days old).`,
+      org.dailyMarketingLimit ?? ''
+    );
+    if (input === null) return;
+    const trimmed = input.trim();
+    if (trimmed && !/^\d+$/.test(trimmed)) {
+      toast.error('Enter a whole number, or leave empty for automatic.');
+      return;
+    }
+    safetyMutation.mutate({ orgId: org.id, body: { dailyMarketingLimit: trimmed ? Number(trimmed) : null } });
+  };
+
   // Suspension Mutation
   const suspendMutation = useMutation({
     mutationFn: async ({ orgId, isSuspended }: { orgId: string; isSuspended: boolean }) => {
@@ -1007,6 +1062,41 @@ export const SuperAdminDashboard: React.FC = () => {
                           >
                             {org.isSuspended ? 'SUSPENDED' : 'ACTIVE'}
                           </span>
+                          {isMessagingPaused(org) && (
+                            <div className="mt-1.5 max-w-[240px]">
+                              <span className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                                {org.messagingPauseScope === 'ALL' ? 'SENDING PAUSED' : 'MARKETING PAUSED'}
+                              </span>
+                              <div className="text-[10px] text-amber-300/80 mt-1 whitespace-normal leading-snug">{org.messagingPauseReason}</div>
+                              <button
+                                onClick={() => handleResumeMessaging(org)}
+                                disabled={safetyMutation.isPending}
+                                className="mt-1 text-[10px] font-bold text-emerald-400 hover:underline cursor-pointer disabled:opacity-50"
+                              >
+                                Resume messaging
+                              </button>
+                            </div>
+                          )}
+                          <div className="mt-1.5 flex flex-wrap gap-1.5 text-[10px]">
+                            <button
+                              onClick={() => handleSetDailyLimit(org)}
+                              className="px-1.5 py-0.5 rounded border border-slate-700 text-slate-400 hover:text-white cursor-pointer"
+                              title="Override the rolling-24h template recipient cap"
+                            >
+                              Limit: {org.dailyMarketingLimit ?? 'auto'}
+                            </button>
+                            <button
+                              onClick={() => handleToggleHighRisk(org)}
+                              className={`px-1.5 py-0.5 rounded border cursor-pointer ${
+                                org.highRiskContentApproved
+                                  ? 'border-rose-500/40 text-rose-400'
+                                  : 'border-slate-700 text-slate-400 hover:text-white'
+                              }`}
+                              title="Allow marketing templates with high-risk content (trading, crypto, loans…)"
+                            >
+                              High-risk: {org.highRiskContentApproved ? 'approved' : 'blocked'}
+                            </button>
+                          </div>
                         </td>
 
                         <td className="py-4 px-6 text-right space-x-2">
@@ -1879,15 +1969,15 @@ export const SuperAdminDashboard: React.FC = () => {
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 text-xs">
                     <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
                       <span className="text-slate-400 font-semibold block">Marketing Messages Sent</span>
                       <div className="text-xl font-black text-emerald-400">
                         {orgFinanceDetails?.metaBreakdown?.marketing?.count || 0}
                       </div>
                       <div className="space-y-0.5 text-[11px]">
-                        <div className="text-amber-400 font-semibold">Meta Base Cost: ₹{orgFinanceDetails?.metaBreakdown?.marketing?.metaCost?.toFixed(2)} (@ ₹0.8628/msg)</div>
-                        <div className="text-blue-400 font-semibold">Client Billed: ₹{orgFinanceDetails?.metaBreakdown?.marketing?.clientBilled?.toFixed(2)} (@ ₹1.00/msg)</div>
+                        <div className="text-amber-400 font-semibold">Meta Base Cost: ₹{orgFinanceDetails?.metaBreakdown?.marketing?.metaCost?.toFixed(2)} (@ ₹{Number(orgFinanceDetails?.metaBreakdown?.marketing?.metaRate || 0).toFixed(4)}/msg)</div>
+                        <div className="text-blue-400 font-semibold">Client Billed: ₹{orgFinanceDetails?.metaBreakdown?.marketing?.clientBilled?.toFixed(2)} (@ ₹{Number(orgFinanceDetails?.metaBreakdown?.marketing?.clientRate || 0).toFixed(2)}/msg)</div>
                         <div className="text-purple-400 font-bold">Prowexa Profit: ₹{orgFinanceDetails?.metaBreakdown?.marketing?.profit?.toFixed(2)}</div>
                       </div>
                     </div>
@@ -1898,9 +1988,21 @@ export const SuperAdminDashboard: React.FC = () => {
                         {orgFinanceDetails?.metaBreakdown?.utility?.count || 0}
                       </div>
                       <div className="space-y-0.5 text-[11px]">
-                        <div className="text-amber-400 font-semibold">Meta Base Cost: ₹{orgFinanceDetails?.metaBreakdown?.utility?.metaCost?.toFixed(2)} (@ ₹0.115/msg)</div>
-                        <div className="text-blue-400 font-semibold">Client Billed: ₹{orgFinanceDetails?.metaBreakdown?.utility?.clientBilled?.toFixed(2)} (@ ₹0.20/msg)</div>
+                        <div className="text-amber-400 font-semibold">Meta Base Cost: ₹{orgFinanceDetails?.metaBreakdown?.utility?.metaCost?.toFixed(2)} (@ ₹{Number(orgFinanceDetails?.metaBreakdown?.utility?.metaRate || 0).toFixed(4)}/msg)</div>
+                        <div className="text-blue-400 font-semibold">Client Billed: ₹{orgFinanceDetails?.metaBreakdown?.utility?.clientBilled?.toFixed(2)} (@ ₹{Number(orgFinanceDetails?.metaBreakdown?.utility?.clientRate || 0).toFixed(2)}/msg)</div>
                         <div className="text-purple-400 font-bold">Prowexa Profit: ₹{orgFinanceDetails?.metaBreakdown?.utility?.profit?.toFixed(2)}</div>
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
+                      <span className="text-slate-400 font-semibold block">Authentication (OTP) Messages Sent</span>
+                      <div className="text-xl font-black text-amber-400">
+                        {orgFinanceDetails?.metaBreakdown?.authentication?.count || 0}
+                      </div>
+                      <div className="space-y-0.5 text-[11px]">
+                        <div className="text-amber-400 font-semibold">Meta Base Cost: ₹{(orgFinanceDetails?.metaBreakdown?.authentication?.metaCost || 0).toFixed(2)} (@ ₹{Number(orgFinanceDetails?.metaBreakdown?.authentication?.metaRate || 0).toFixed(4)}/msg)</div>
+                        <div className="text-blue-400 font-semibold">Client Billed: ₹{(orgFinanceDetails?.metaBreakdown?.authentication?.clientBilled || 0).toFixed(2)} (@ ₹{Number(orgFinanceDetails?.metaBreakdown?.authentication?.clientRate || 0).toFixed(2)}/msg)</div>
+                        <div className="text-purple-400 font-bold">Prowexa Profit: ₹{(orgFinanceDetails?.metaBreakdown?.authentication?.profit || 0).toFixed(2)}</div>
                       </div>
                     </div>
 

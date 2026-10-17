@@ -1,5 +1,6 @@
 import { prisma } from '../config/database.js';
 import { AppError } from '../middlewares/error-handler.middleware.js';
+import { isValidWhatsappNumber } from './messaging-safety.service.js';
 
 export interface CreateContactInput {
   phoneNumber: string;
@@ -71,8 +72,17 @@ export function cleanPhone(phone: string): string {
   return `+${cleanDigits}`;
 }
 
+function invalidPhoneError(raw: string) {
+  return new AppError(
+    `"${raw}" is not a valid WhatsApp number. Use the full number with country code, e.g. 919876543210.`,
+    400,
+    'INVALID_PHONE_NUMBER'
+  );
+}
+
 export async function createContact(organizationId: string, input: CreateContactInput) {
   const formattedPhone = cleanPhone(input.phoneNumber);
+  if (!isValidWhatsappNumber(formattedPhone)) throw invalidPhoneError(input.phoneNumber);
 
   const existing = await prisma.contact.findUnique({
     where: {
@@ -130,6 +140,7 @@ export async function updateContact(organizationId: string, contactId: string, i
   let formattedPhone: string | undefined;
   if (input.phoneNumber !== undefined && input.phoneNumber.trim()) {
     formattedPhone = cleanPhone(input.phoneNumber);
+    if (!isValidWhatsappNumber(formattedPhone)) throw invalidPhoneError(input.phoneNumber);
     if (formattedPhone !== contact.phoneNumber) {
       const clash = await prisma.contact.findUnique({
         where: { organizationId_phoneNumber: { organizationId, phoneNumber: formattedPhone } },
@@ -158,6 +169,7 @@ export async function updateContact(organizationId: string, contactId: string, i
 export async function bulkImportContacts(organizationId: string, contacts: CreateContactInput[]) {
   let createdCount = 0;
   let skippedCount = 0;
+  const invalidNumbers: string[] = [];
 
   for (const item of contacts) {
     try {
@@ -167,7 +179,14 @@ export async function bulkImportContacts(organizationId: string, contacts: Creat
       // (which does normalize), so the same real number imported in a
       // different raw format created a duplicate contact instead of
       // updating the existing one.
-      const formattedPhone = cleanPhone(item.phoneNumber);
+      const formattedPhone = cleanPhone(item.phoneNumber || '');
+      // Junk numbers (truncated by Excel, missing digits) are what Meta
+      // reports as "undeliverable" — never let them into the CRM.
+      if (!isValidWhatsappNumber(formattedPhone)) {
+        skippedCount++;
+        if (invalidNumbers.length < 20) invalidNumbers.push(String(item.phoneNumber ?? ''));
+        continue;
+      }
       await prisma.contact.upsert({
         where: {
           organizationId_phoneNumber: {
@@ -194,7 +213,7 @@ export async function bulkImportContacts(organizationId: string, contacts: Creat
     }
   }
 
-  return { createdCount, skippedCount, totalProcessed: contacts.length };
+  return { createdCount, skippedCount, invalidNumbers, totalProcessed: contacts.length };
 }
 
 export async function listTags(organizationId: string) {

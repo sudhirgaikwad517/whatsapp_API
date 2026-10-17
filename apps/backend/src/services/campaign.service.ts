@@ -2,6 +2,13 @@ import { prisma } from '../config/database.js';
 import { marketingQueue } from '../queues/index.js';
 import { AppError } from '../middlewares/error-handler.middleware.js';
 import { cleanPhone } from './contact.service.js';
+import { assertCanAffordBulkSend } from './billing-wallet.service.js';
+import {
+  isValidWhatsappNumber,
+  assertMarketingContentAllowed,
+  assertOrgCanSendTemplate,
+  assertTemplateRecipientCapacity,
+} from './messaging-safety.service.js';
 
 export interface CsvContactItem {
   phoneNumber: string;
@@ -36,6 +43,29 @@ export interface CreateCampaignInput {
   // Chatbot Flow (see webhook.worker.ts's campaign-triggered-flow check)
   // instead of going through normal keyword-trigger matching.
   triggerFlowId?: string;
+  // Required for MARKETING templates: the sender confirms every recipient
+  // opted in to WhatsApp messages from this business. Stored on the campaign
+  // (who + when) as evidence for Meta policy reviews.
+  consentConfirmed?: boolean;
+  consentConfirmedById?: string;
+}
+
+/**
+ * Policy gates shared by launch and resume: org not paused, content not
+ * high-risk, consent attested, and the batch fits today's safe sending
+ * volume (only checked when everything would go out now — a batched or
+ * scheduled campaign is re-checked message by message in campaign.worker).
+ */
+async function assertCampaignSendAllowed(
+  organizationId: string,
+  template: { name: string; category: string | null; components: unknown },
+  opts: { recipientCount: number; immediateRecipients: number }
+) {
+  await assertOrgCanSendTemplate(organizationId, template.category);
+  await assertMarketingContentAllowed(organizationId, template);
+  if (opts.immediateRecipients > 0) {
+    await assertTemplateRecipientCapacity(organizationId, opts.immediateRecipients);
+  }
 }
 
 const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -110,6 +140,17 @@ export async function createCampaign(organizationId: string, input: CreateCampai
     );
   }
 
+  await assertOrgCanSendTemplate(organizationId, template.category);
+  await assertMarketingContentAllowed(organizationId, template);
+  const isMarketing = (template.category || '').toUpperCase() === 'MARKETING';
+  if (isMarketing && input.consentConfirmed !== true) {
+    throw new AppError(
+      'Please confirm that every contact in this audience has opted in to receive WhatsApp marketing messages from your business. Messaging people who did not opt in is the most common reason WhatsApp bans a number.',
+      400,
+      'CONSENT_REQUIRED'
+    );
+  }
+
   let targetContacts: Array<{ id: string; phoneNumber: string; firstName?: string | null }> = [];
 
   const skippedCsvRows: string[] = [];
@@ -128,7 +169,11 @@ export async function createCampaign(organizationId: string, input: CreateCampai
       // is VarChar(50) — writing anything longer used to throw an opaque,
       // unhandled Prisma error that aborted the ENTIRE campaign, not just
       // this one bad row. Skip it and keep the rest of the batch going.
-      if (!formattedPhone || formattedPhone.length > 50) {
+      // Also skips numbers that can't be real WhatsApp numbers (Excel-
+      // truncated, missing digits) — on 2026-10-17 a CSV of 7-8 digit
+      // "numbers" produced hundreds of "undeliverable" errors, a direct hit
+      // to the number's quality rating.
+      if (!formattedPhone || formattedPhone.length > 50 || !isValidWhatsappNumber(formattedPhone)) {
         skippedCsvRows.push(rawContact.phoneNumber);
         continue;
       }
@@ -220,8 +265,18 @@ export async function createCampaign(organizationId: string, input: CreateCampai
     });
   }
 
+  // CRM/REPEAT audiences can hold numbers saved before validation existed.
+  targetContacts = targetContacts.filter((c) => isValidWhatsappNumber(c.phoneNumber));
+
   if (!targetContacts.length) {
     throw new AppError('No eligible opted-in contacts found for the selected campaign audience.', 400, 'NO_TARGET_CONTACTS');
+  }
+
+  // Scheduled campaigns are only checked per message when they actually run
+  // (the org may well recharge before then); an immediate launch fails fast
+  // here instead of creating a campaign whose every recipient will fail.
+  if (!input.scheduledAt) {
+    await assertCanAffordBulkSend(organizationId, template.category, targetContacts.length);
   }
 
   let triggerFlowId: string | null = null;
@@ -235,6 +290,11 @@ export async function createCampaign(organizationId: string, input: CreateCampai
   const isBatchEnabled = Boolean(input.isBatchEnabled);
   const batchSize = Math.max(50, Number(input.batchSize) || 50);
   const batchIntervalMinutes = Math.max(1, Number(input.batchIntervalMinutes) || 20);
+
+  await assertCampaignSendAllowed(organizationId, template, {
+    recipientCount: targetContacts.length,
+    immediateRecipients: input.scheduledAt ? 0 : isBatchEnabled ? Math.min(batchSize, targetContacts.length) : targetContacts.length,
+  });
 
   // Create campaign record with recipient snapshots
   const campaign = await prisma.campaign.create({
@@ -252,6 +312,8 @@ export async function createCampaign(organizationId: string, input: CreateCampai
       campaignKnowledgeBase: input.campaignKnowledgeBase?.trim() || null,
       headerMediaUrl: input.headerMediaUrl?.trim() || null,
       triggerFlowId,
+      consentConfirmedAt: input.consentConfirmed ? new Date() : null,
+      consentConfirmedById: input.consentConfirmed ? input.consentConfirmedById || null : null,
       recipients: {
         create: targetContacts.map((c) => ({
           contactId: c.id,
@@ -326,7 +388,12 @@ export async function getCampaignRepeatAudience(organizationId: string, campaign
  * snapshotting, billing, BullMQ enqueueing) via audienceSource: 'REPEAT'
  * rather than duplicating any of that logic here.
  */
-export async function relaunchCampaign(organizationId: string, campaignId: string, name?: string) {
+export async function relaunchCampaign(
+  organizationId: string,
+  campaignId: string,
+  name?: string,
+  consent?: { confirmed?: boolean; userId?: string }
+) {
   const original = await prisma.campaign.findFirst({
     where: { id: campaignId, organizationId },
     include: { recipients: { select: { contactId: true } } },
@@ -354,6 +421,8 @@ export async function relaunchCampaign(organizationId: string, campaignId: strin
   }
 
   return createCampaign(organizationId, {
+    consentConfirmed: Boolean(original.consentConfirmedAt) || consent?.confirmed === true,
+    consentConfirmedById: original.consentConfirmedById || consent?.userId,
     name: name?.trim() || `${original.name} (Relaunch)`,
     templateId: original.templateId,
     headerMediaUrl: original.headerMediaUrl || undefined,
@@ -548,10 +617,18 @@ export async function retryCampaign(organizationId: string, campaignId: string) 
     throw new AppError('No unsent or pending recipients to resume for this campaign.', 400, 'NO_RECIPIENTS_TO_RETRY');
   }
 
+  await assertCampaignSendAllowed(organizationId, campaign.template, {
+    recipientCount: campaign.recipients.length,
+    immediateRecipients: campaign.isBatchEnabled
+      ? Math.min(campaign.batchSize, campaign.recipients.length)
+      : campaign.recipients.length,
+  });
+  await assertCanAffordBulkSend(organizationId, campaign.template.category, campaign.recipients.length);
+
   // Update status to PROCESSING
   await prisma.campaign.update({
     where: { id: campaignId },
-    data: { status: 'PROCESSING' },
+    data: { status: 'PROCESSING', pausedReason: null },
   });
 
   // Re-enqueue jobs to BullMQ for unsent recipients only
@@ -590,9 +667,23 @@ export async function deleteCampaign(organizationId: string, campaignId: string)
 
   if (!campaign) throw new AppError('Campaign not found.', 404, 'CAMPAIGN_NOT_FOUND');
 
+  // Queued jobs for this campaign are skipped by campaign.worker once the
+  // row is gone. (Deleting a running campaign used to make every remaining
+  // job crash after sending, get retried, and resend — 3 copies per
+  // recipient on 2026-10-17.)
   await prisma.campaign.delete({
     where: { id: campaignId },
   });
 
   return { success: true, message: 'Campaign deleted successfully.' };
+}
+
+/** Stops a running/scheduled campaign; unsent recipients can be resumed later. */
+export async function pauseCampaign(organizationId: string, campaignId: string) {
+  const { count } = await prisma.campaign.updateMany({
+    where: { id: campaignId, organizationId, status: { in: ['PROCESSING', 'SCHEDULED'] } },
+    data: { status: 'PAUSED', pausedReason: 'Paused manually.' },
+  });
+  if (count === 0) throw new AppError('Only a running or scheduled campaign can be paused.', 400, 'CAMPAIGN_NOT_RUNNING');
+  return { success: true };
 }

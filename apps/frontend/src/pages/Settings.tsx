@@ -3,6 +3,8 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Settings as SettingsIcon, Link2, ShieldCheck, CheckCircle, RefreshCw, Bot, Plus, Trash2, Tag, CreditCard } from 'lucide-react';
 import { apiClient, API_BASE_URL } from '../services/api.client';
+import { DeveloperApiCard } from '../components/settings/DeveloperApiCard';
+import { useAuthStore } from '../store/auth.store';
 
 declare global {
   interface Window {
@@ -12,6 +14,8 @@ declare global {
 }
 
 export const Settings: React.FC = () => {
+  const { user } = useAuthStore();
+  const isOwner = user?.role === 'BUSINESS_OWNER';
   const [orgName, setOrgName] = useState('');
   const [timezone, setTimezone] = useState('');
   const [logoUrl, setLogoUrl] = useState('');
@@ -687,6 +691,8 @@ export const Settings: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {isOwner && <DeveloperApiCard />}
     </div>
   );
 };

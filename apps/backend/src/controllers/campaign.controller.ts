@@ -7,7 +7,7 @@ export async function createCampaign(req: AuthenticatedRequest, res: Response, n
   try {
     const orgId = req.user!.organizationId;
     await checkPlanNotExpired(orgId);
-    const data = await CampaignService.createCampaign(orgId, req.body);
+    const data = await CampaignService.createCampaign(orgId, { ...req.body, consentConfirmedById: req.user!.userId });
     res.status(201).json({ success: true, data });
   } catch (err) {
     next(err);
@@ -79,7 +79,10 @@ export async function relaunchCampaign(req: AuthenticatedRequest, res: Response,
     const orgId = req.user!.organizationId;
     await checkPlanNotExpired(orgId);
     const campaignId = req.params.id;
-    const data = await CampaignService.relaunchCampaign(orgId, campaignId, req.body?.name);
+    const data = await CampaignService.relaunchCampaign(orgId, campaignId, req.body?.name, {
+      confirmed: req.body?.consentConfirmed === true,
+      userId: req.user!.userId,
+    });
     res.status(201).json({ success: true, data });
   } catch (err) {
     next(err);
@@ -91,6 +94,16 @@ export async function removeCampaign(req: AuthenticatedRequest, res: Response, n
     const orgId = req.user!.organizationId;
     const campaignId = req.params.id;
     const data = await CampaignService.deleteCampaign(orgId, campaignId);
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function pauseCampaign(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const orgId = req.user!.organizationId;
+    const data = await CampaignService.pauseCampaign(orgId, req.params.id);
     res.status(200).json({ success: true, data });
   } catch (err) {
     next(err);

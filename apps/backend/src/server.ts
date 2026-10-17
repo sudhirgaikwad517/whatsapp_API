@@ -14,6 +14,7 @@ import './workers/payment-order-poll.worker.js';
 import './workers/sla-reassignment.worker.js';
 import './workers/disappearing-messages.worker.js';
 import './workers/flow-session-sweep.worker.js';
+import './workers/developer-webhook.worker.js';
 
 const app = createApp();
 const server = http.createServer(app);

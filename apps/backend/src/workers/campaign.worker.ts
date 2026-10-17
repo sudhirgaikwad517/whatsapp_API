@@ -1,8 +1,30 @@
 import { Worker, Job } from 'bullmq';
-import { createRedisConnection } from '../config/redis.js';
+import { createRedisConnection, redis } from '../config/redis.js';
 import { prisma } from '../config/database.js';
 import { logger } from '../utils/logger.js';
 import { sendMetaOutboundMessage, isRetryableMetaError } from '../services/meta-whatsapp.service.js';
+import { reserveMessageCharge, completeMessageCharge, releaseMessageCharge } from '../services/billing-wallet.service.js';
+import { estimateTemplateCharge } from '../services/usage-metrics.service.js';
+import { AppError } from '../middlewares/error-handler.middleware.js';
+import {
+  isValidWhatsappNumber,
+  assertOrgCanSendTemplate,
+  getTemplateRecipientCapacity,
+  marketingFrequencyBlock,
+  evaluateCampaignHealth,
+} from '../services/messaging-safety.service.js';
+
+/** Fails just this recipient (no Meta call, not retried, not billed). */
+function skipRecipient(message: string, code: string): never {
+  throw new AppError(message, 422, code);
+}
+
+async function pauseCampaignWith(campaignId: string, reason: string) {
+  await prisma.campaign.updateMany({
+    where: { id: campaignId, status: { in: ['PROCESSING', 'SCHEDULED'] } },
+    data: { status: 'PAUSED', pausedReason: reason },
+  });
+}
 
 interface CampaignMessageJobData {
   campaignId: string;
@@ -26,6 +48,16 @@ export const campaignWorker = new Worker(
     const data = job.data as CampaignMessageJobData;
     logger.info({ jobId: job.id, campaignId: data.campaignId, phone: data.phoneNumber }, 'Processing campaign broadcast job');
 
+    let reservationId: string | null = null;
+    // Set once Meta has accepted the message. After that point nothing may
+    // trigger a BullMQ retry — a retry re-runs the whole job and sends the
+    // customer a duplicate (and bills it twice).
+    let metaAccepted = false;
+    // One send per recipient, ever: two jobs for the same recipient (a
+    // Resume clicked while the original jobs are still queued) could
+    // otherwise both see it as unsent and both message the customer.
+    const sendLockKey = `campaign-send:${data.campaignId}:${data.contactId}`;
+    let holdsSendLock = false;
     try {
       // Resolved early (not just at message-save time below) so the template
       // lookup can be scoped to the exact WABA + language actually used —
@@ -50,6 +82,12 @@ export const campaignWorker = new Worker(
       const campaign = await prisma.campaign.findUnique({
         where: { id: data.campaignId },
       });
+      // Deleted or paused (manually, or by a safety guard) — leave the
+      // recipient untouched so a resume can pick it up, and send nothing.
+      if (!campaign || !['PROCESSING', 'SCHEDULED'].includes(campaign.status)) {
+        logger.info({ jobId: job.id, campaignId: data.campaignId, status: campaign?.status ?? 'DELETED' }, 'Campaign not running — skipping queued job.');
+        return;
+      }
       const variableMapping = (campaign?.variableMapping as Record<string, string>) || {};
 
       const contact = await prisma.contact.findUnique({ where: { id: data.contactId } });
@@ -158,18 +196,83 @@ export const campaignWorker = new Worker(
         );
         return;
       }
+      // No recipient row means it was removed with its campaign — never send.
+      if (!existingRecipient) return;
+      // Already processed by an earlier run of this job.
+      if (existingRecipient.status !== 'ACCEPTED') return;
+
+      // ── Safety gates (see messaging-safety.service.ts) ────────────────
+      if (!tpl || tpl.status !== 'APPROVED') {
+        await pauseCampaignWith(
+          data.campaignId,
+          `TEMPLATE_NOT_APPROVED: Template "${data.templateName}" is ${tpl?.status || 'missing'} at Meta. Resume once it is APPROVED again.`
+        );
+        return;
+      }
+      try {
+        await assertOrgCanSendTemplate(data.organizationId, tpl.category);
+      } catch (err: any) {
+        await pauseCampaignWith(data.campaignId, `${err.code}: ${err.message}`);
+        return;
+      }
+      if (!isValidWhatsappNumber(data.phoneNumber)) {
+        skipRecipient('Not a valid WhatsApp number — skipped without sending.', 'INVALID_PHONE_NUMBER');
+      }
+      if (!contact || contact.isOptedIn === false) {
+        skipRecipient('Contact has opted out — skipped.', 'CONTACT_OPTED_OUT');
+      }
+
+      // Every 10th message, stop a campaign whose list is clearly bad.
+      if ((campaign.sentCount + campaign.failedCount) % 10 === 0 && (await evaluateCampaignHealth(data.campaignId))) {
+        return;
+      }
+
+      const { remaining } = await getTemplateRecipientCapacity(data.organizationId);
+      if (remaining <= 0) {
+        await pauseCampaignWith(
+          data.campaignId,
+          'DAILY_LIMIT_REACHED: Your number reached its safe daily sending limit. Resume this campaign tomorrow to send the rest.'
+        );
+        return;
+      }
+
+      // 0. Hold this message's charge before sending. An empty wallet fails
+      // the recipient with INSUFFICIENT_BALANCE (402 — not retried) instead
+      // of broadcasting on credit. Priced per recipient because a utility
+      // template is free for a contact whose service window is open.
+      const existingConversation = waAccount
+        ? await prisma.conversation.findUnique({
+            where: { whatsappAccountId_contactId: { whatsappAccountId: waAccount.id, contactId: data.contactId } },
+            select: { id: true },
+          })
+        : null;
+      if ((tpl.category || '').toUpperCase() === 'MARKETING') {
+        const capped = await marketingFrequencyBlock(existingConversation?.id || null);
+        if (capped) skipRecipient(capped, 'FREQUENCY_CAPPED');
+      }
+
+      holdsSendLock = (await redis.set(sendLockKey, '1', 'EX', 7 * 24 * 60 * 60, 'NX')) === 'OK';
+      if (!holdsSendLock) {
+        logger.info({ jobId: job.id, campaignId: data.campaignId, contactId: data.contactId }, 'Another job already sending to this recipient — skipping duplicate.');
+        return;
+      }
+
+      const charge = await estimateTemplateCharge(prisma, tpl?.category, existingConversation?.id || null);
+      reservationId = await reserveMessageCharge(data.organizationId, charge);
 
       // 1. Dispatch template message via Meta Graph API
       const metaRes = await sendMetaOutboundMessage(data.organizationId, data.phoneNumber, {
         type: 'template',
         template: templateObject,
       });
+      metaAccepted = true;
 
       if (waAccount) {
         const snippet = renderedBodyText.slice(0, 100);
 
-        // Upsert conversation (24-hour window extension)
-        const windowExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+        // Upsert conversation. windowExpiresAt is not touched: a template
+        // doesn't open the customer service window, only a customer reply
+        // does (webhook.worker sets it on inbound messages).
         const conversation = await prisma.conversation.upsert({
           where: {
             whatsappAccountId_contactId: {
@@ -178,7 +281,6 @@ export const campaignWorker = new Worker(
             },
           },
           update: {
-            windowExpiresAt,
             lastMessageSnippet: snippet,
             lastMessageAt: new Date(),
             status: 'OPEN',
@@ -187,7 +289,6 @@ export const campaignWorker = new Worker(
             organizationId: data.organizationId,
             whatsappAccountId: waAccount.id,
             contactId: data.contactId,
-            windowExpiresAt,
             lastMessageSnippet: snippet,
             lastMessageAt: new Date(),
             status: 'OPEN',
@@ -214,6 +315,8 @@ export const campaignWorker = new Worker(
           },
         });
       }
+      await completeMessageCharge(reservationId);
+      reservationId = null;
 
       // 3. Update recipient log status to SENT and record sentAt
       await prisma.campaignRecipient.updateMany({
@@ -247,6 +350,19 @@ export const campaignWorker = new Worker(
 
       logger.info({ campaignId: data.campaignId, wamid: metaRes.wamid }, 'Campaign message dispatched successfully');
     } catch (err: any) {
+      // Never leave a hold on the wallet for a message that wasn't saved.
+      await releaseMessageCharge(reservationId);
+
+      if (metaAccepted) {
+        // The customer already has the message — only our own bookkeeping
+        // failed. Retrying would send it again, so log and stop here.
+        logger.error(
+          { campaignId: data.campaignId, contactId: data.contactId, err: err.message },
+          'Bookkeeping failed after a successful campaign send — not retrying to avoid a duplicate message.'
+        );
+        return;
+      }
+
       const retryable = isRetryableMetaError(err);
 
       if (retryable && !isFinalAttempt) {
@@ -254,6 +370,8 @@ export const campaignWorker = new Worker(
           { campaignId: data.campaignId, attempt: job.attemptsMade + 1, maxAttempts, err: err.message },
           'Transient failure dispatching campaign message — will retry via BullMQ backoff.'
         );
+        // Nothing was sent — let the retry take the lock again.
+        if (holdsSendLock) await redis.del(sendLockKey).catch(() => {});
         throw err; // rethrow so BullMQ's configured attempts/backoff actually retries
       }
 
@@ -264,7 +382,9 @@ export const campaignWorker = new Worker(
         where: { campaignId: data.campaignId, contactId: data.contactId },
         data: {
           status: 'FAILED',
-          errorCode: err.code || 'META_DISPATCH_ERROR',
+          // Meta's own numeric code when there is one — that's what the
+          // campaign health check and the dashboard need, not our generic one.
+          errorCode: err.metaErrorCode || err.code || 'META_DISPATCH_ERROR',
           errorMessage: err.message || 'Meta API Dispatch Failed',
         },
       });
@@ -291,19 +411,20 @@ export const campaignWorker = new Worker(
     }
 
     // 4. Check if campaign completion condition is met
-    const campaign = await prisma.campaign.findUnique({
-      where: { id: data.campaignId },
+    // Done when no recipient is still waiting. (sentCount + failedCount used
+    // to be compared to totalTarget, but a delivery failure reported later
+    // by webhook increments failedCount for a recipient already counted in
+    // sentCount — so the campaign could flip to COMPLETED while recipients
+    // were still queued, and those would then be skipped as "not running".)
+    const pendingRecipients = await prisma.campaignRecipient.count({
+      where: { campaignId: data.campaignId, status: 'ACCEPTED' },
     });
-
-    if (campaign) {
-      const processedTotal = campaign.sentCount + campaign.failedCount;
-      if (processedTotal >= campaign.totalTarget) {
-        await prisma.campaign.update({
-          where: { id: data.campaignId },
-          data: { status: 'COMPLETED' },
-        });
-        logger.info({ campaignId: data.campaignId }, 'Campaign broadcast marked COMPLETED');
-      }
+    if (pendingRecipients === 0) {
+      const { count } = await prisma.campaign.updateMany({
+        where: { id: data.campaignId, status: { in: ['PROCESSING', 'SCHEDULED'] } },
+        data: { status: 'COMPLETED' },
+      });
+      if (count > 0) logger.info({ campaignId: data.campaignId }, 'Campaign broadcast marked COMPLETED');
     }
   },
   {

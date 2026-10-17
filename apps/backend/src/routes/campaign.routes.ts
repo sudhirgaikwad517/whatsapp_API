@@ -61,6 +61,13 @@ router.get('/:id/repeat-audience', authorize(UserRole.BUSINESS_OWNER, UserRole.M
 router.post('/:id/relaunch', authorize(UserRole.BUSINESS_OWNER, UserRole.MANAGER), CampaignController.relaunchCampaign);
 
 /**
+ * @route   POST /api/v1/campaigns/:id/pause
+ * @desc    Pause a running/scheduled campaign (resume later with /retry)
+ * @access  Bearer (Business Owner, Manager)
+ */
+router.post('/:id/pause', authorize(UserRole.BUSINESS_OWNER, UserRole.MANAGER), CampaignController.pauseCampaign);
+
+/**
  * @route   DELETE /api/v1/campaigns/:id
  * @desc    Delete a campaign and its recipient history
  * @access  Bearer (Business Owner, Manager)
