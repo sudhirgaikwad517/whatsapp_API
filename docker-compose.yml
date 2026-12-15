@@ -44,7 +44,7 @@ services:
     container_name: prowexa_backend
     restart: always
     ports:
-      - "5050:5050"
+      - "127.0.0.1:5050:5050"
     volumes:
       - prowexa_uploads:/app/uploads
     deploy:
@@ -86,6 +86,7 @@ services:
       SMTP_PASS: ${SMTP_PASS:-}
       SMTP_FROM: ${SMTP_FROM:-Prowexa <no-reply@wabtic.com>}
       SALES_NOTIFICATION_EMAIL: ${SALES_NOTIFICATION_EMAIL:-connect@prowexa.com}
+      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
     depends_on:
       - postgres
       - redis
@@ -103,7 +104,7 @@ services:
     container_name: prowexa_frontend
     restart: always
     ports:
-      - "8085:8080"
+      - "127.0.0.1:8085:8080"
     deploy:
       resources:
         limits:
@@ -121,7 +122,7 @@ services:
     container_name: prowexa_website
     restart: always
     ports:
-      - "8086:8080"
+      - "127.0.0.1:8086:8080"
     deploy:
       resources:
         limits:

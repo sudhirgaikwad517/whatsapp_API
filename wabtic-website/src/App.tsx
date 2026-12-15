@@ -36,6 +36,16 @@ import { RegisterPage } from '@/pages/RegisterPage';
 import { ForgotPasswordPage } from '@/pages/ForgotPasswordPage';
 import { ResetPasswordPage } from '@/pages/ResetPasswordPage';
 import { VisitorLeadPopup } from '@/components/VisitorLeadPopup';
+
+const PATH_TABS: Record<string, NavTab> = {
+  '/privacy': 'privacy',
+  '/privacy-policy': 'privacy',
+  '/data-deletion': 'privacy',
+  '/terms': 'terms',
+  '/refund': 'refund',
+  '/refund-policy': 'refund',
+};
+
 export function App() {
   const [currentTab, setCurrentTab] = useState<NavTab>('home');
   const [resetToken, setResetToken] = useState('');
@@ -63,9 +73,24 @@ export function App() {
       setCurrentTab(tabParam);
       window.history.replaceState({}, document.title, window.location.pathname);
     }
+
+    // Direct links to the legal pages (Meta's app settings require plain URLs
+    // for the privacy policy, terms and data-deletion instructions).
+    const pathTab = PATH_TABS[window.location.pathname.replace(/\/+$/, '')];
+    if (pathTab) {
+      setCurrentTab(pathTab);
+      if (window.location.pathname.startsWith('/data-deletion')) {
+        setTimeout(() => document.getElementById('data-deletion')?.scrollIntoView(), 50);
+      }
+    }
   }, []);
 
   const handleNavigate = (tab: NavTab) => {
+    // Leaving a direct-linked legal page: drop its path so a refresh doesn't
+    // jump back to it.
+    if (window.location.pathname !== '/') {
+      window.history.replaceState({}, document.title, '/');
+    }
     setCurrentTab(tab);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };

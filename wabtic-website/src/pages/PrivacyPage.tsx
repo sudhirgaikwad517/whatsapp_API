@@ -219,7 +219,7 @@ export function PrivacyPage() {
         </section>
 
         {/* Section 11 */}
-        <section className="space-y-3">
+        <section id="data-deletion" className="space-y-3 scroll-mt-24">
           <h2 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
             <FileText className="w-5 h-5 text-[#25D366]" /> 11. Data Export & Deletion
           </h2>
