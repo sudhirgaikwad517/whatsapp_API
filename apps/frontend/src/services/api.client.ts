@@ -82,6 +82,12 @@ apiClient.interceptors.response.use(
         await refreshPromise;
         return apiClient(originalRequest);
       } catch {
+        // The session is gone for good: drop the locally cached user too.
+        // Otherwise Login.tsx sees isAuthenticated (read from localStorage),
+        // navigates straight back to '/', which 401s again and sends us back
+        // to /login: an endless reload loop.
+        localStorage.removeItem('auth_user');
+        localStorage.removeItem('is_impersonating');
         if (!PUBLIC_PATHS.includes(window.location.pathname)) {
           window.location.href = '/login';
         }
